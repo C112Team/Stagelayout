@@ -3148,7 +3148,10 @@ function ptStageCardHTML(stage, nodesByMc){
     const t = PROD_TOTALS.get(String(w.mc));
     if(t){ stageTarget += t.target; stageProd += t.prod; }
     const cur = ptCurrentRatio(w.mc);
-    if(cur){
+    // Only a WS with its OWN live reading counts toward the stage total — a WS showing a
+    // pass-through ("No IoT" + inherited production) is only surfacing a number that's already
+    // counted at the real WS upstream; adding it again here would double it.
+    if(cur && cur.own){
       anyIot=true;
       // Two WS sharing the same letter-group duplicate signature (see parseCurrentProductionWorkbook)
       // report the SAME live production number — count it once per stage, not once per WS, or the
@@ -3183,7 +3186,9 @@ function ptStageCardHTML(stage, nodesByMc){
     else {
       const parts = [];
       if(t) parts.push(`Prod/Tgt ${Math.round(t.prod)}/${Math.round(t.target)}`);
-      parts.push(cur? `<span class="current"><span class="live-dot"></span>IoT ${cur.achieved}/${cur.expected}</span>` : '<span class="muted">No IoT</span>');
+      if(cur && cur.own) parts.push(`<span class="current"><span class="live-dot"></span>IoT ${cur.achieved}/${cur.expected}</span>`);
+      else if(cur) parts.push(`<span class="muted">No IoT</span> · <span class="current">Production ${cur.achieved}</span>`);
+      else parts.push('<span class="muted">No IoT</span>');
       if(prevStock) parts.push(`<span class="${prevStock.value>=0?'stock-pos':'stock-neg'}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="event.stopPropagation();ptShowStockDetail('${w.mc}','previous')">Prev ${prevStock.value>=0?'+':''}${Math.round(prevStock.value)}</span>`);
       if(todayStock) parts.push(`<span class="${todayStock.value>=0?'stock-pos':'stock-neg'}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="event.stopPropagation();ptShowStockDetail('${w.mc}','today')">Today ${todayStock.value>=0?'+':''}${Math.round(todayStock.value)}</span>`);
       ratioLine = parts.join(' · ');
@@ -3804,7 +3809,56 @@ function ptComputeStock(prodTotals){
 /* "Today Stock" — identical pool/merge formula, but fed from the Current-production (hourly IoT)
    file's "achieved" figure instead of the day-wise production report's cumulative "prod". */
 function ptComputeCurrentStock(){
-  return ptComputeStockFromGetter(ws => ((CURRENT_PROD.get(ws)||{}).achieved)||0, ws => (CURRENT_PROD.get(ws)||{}).dupKey||'');
+  const eff = CURRENT_EFFECTIVE_GETTER || ptMakeEffectiveCurrentProdGetter();
+  return ptComputeStockFromGetter(eff, ws => (CURRENT_PROD.get(ws)||{}).dupKey||'');
+}
+/* A WS with no row in today's IoT file (no device/no live reading) would otherwise reset its
+   production to 0 in every downstream calc — wrongly cutting the flow and making the FULL
+   upstream production look stuck as Stock at that WS, and vanish from everything after it. This
+   getter instead treats such a WS as fully transparent: its "effective" production is whatever
+   its own predecessor(s) effectively produced (pool/merge-grouped the same way Stock is),
+   recursing further back if THEY also have no live reading. A WS with its own live reading
+   always just uses that reading; one with neither a reading nor a predecessor is 0. Memoized per
+   call (predecessor chains can branch/share) with a cycle guard. */
+function ptMakeEffectiveCurrentProdGetter(){
+  const info = ptBuildWsPredecessorInfo();
+  const memo = new Map();
+  function resolve(ws, visiting){
+    const key = String(ws);
+    if(memo.has(key)) return memo.get(key);
+    if(visiting.has(key)) return 0; // cycle guard
+    visiting.add(key);
+    const d = CURRENT_PROD.get(key);
+    let val;
+    if(d && d.activeHours){
+      val = d.achieved||0;
+    } else {
+      const inner = info.get(key);
+      if(!inner || !inner.size){
+        val = 0;
+      } else {
+        const groups = new Map();
+        inner.forEach((opName, predWs)=>{
+          const norm = String(opName).trim().toLowerCase();
+          if(!groups.has(norm)) groups.set(norm, {sum:0, dupKeys:new Set()});
+          const g = groups.get(norm);
+          const predD = CURRENT_PROD.get(String(predWs));
+          const dk = predD ? predD.dupKey : '';
+          if(dk && g.dupKeys.has(dk)) { /* already pooled this duplicate-group's number */ }
+          else {
+            if(dk) g.dupKeys.add(dk);
+            g.sum += resolve(predWs, visiting);
+          }
+        });
+        const groupList = [...groups.values()];
+        val = !groupList.length ? 0 : (groupList.length<=1 ? groupList[0].sum : Math.min(...groupList.map(g=>g.sum)));
+      }
+    }
+    visiting.delete(key);
+    memo.set(key, val);
+    return val;
+  }
+  return ws => resolve(ws, new Set());
 }
 /* Stage-level combined Stock: one figure per stage, single-WS stages included — a single-WS
    stage is just the n=1 case of the same "group by operation, pool vs merge" math (so it reads
@@ -3861,7 +3915,8 @@ function ptComputeStageStockDetail(stage, nodesByMc){
   return ptComputeStageStockDetailFromGetter(stage, nodesByMc, ws=> ((PROD_TOTALS.get(ws)||{}).prod)||0);
 }
 function ptComputeCurrentStageStockDetail(stage, nodesByMc){
-  return ptComputeStageStockDetailFromGetter(stage, nodesByMc, ws=> ((CURRENT_PROD.get(ws)||{}).achieved)||0, ws=> (CURRENT_PROD.get(ws)||{}).dupKey||'');
+  const eff = CURRENT_EFFECTIVE_GETTER || ptMakeEffectiveCurrentProdGetter();
+  return ptComputeStageStockDetailFromGetter(stage, nodesByMc, eff, ws=> (CURRENT_PROD.get(ws)||{}).dupKey||'');
 }
 function ptComputeStageStock(stage, nodesByMc){
   return ptComputeStageStockDetail(stage, nodesByMc).value;
@@ -3923,13 +3978,20 @@ function ptShowStageStockDetail(stageNo, which){
 }
 function ptCurrentRatio(mc){
   const d = CURRENT_PROD.get(String(mc));
-  if(!d || !d.activeHours) return null;
-  return {achieved: Math.round(d.achieved), expected: Math.round(d.expected), dupKey: d.dupKey||''};
+  if(d && d.activeHours) return {achieved: Math.round(d.achieved), expected: Math.round(d.expected), dupKey: d.dupKey||'', own:true};
+  // No live reading of its own — still "No IoT" (no device), but show the production that
+  // passed through from its predecessor(s) instead of letting it silently disappear.
+  const getEff = CURRENT_EFFECTIVE_GETTER || ptMakeEffectiveCurrentProdGetter();
+  const eff = getEff(mc);
+  if(eff>0) return {achieved: Math.round(eff), expected: null, dupKey: '', own:false};
+  return null;
 }
 let PROD_TOTALS = new Map(), PROD_STOCK = new Map(), CURRENT_STOCK = new Map();
+let CURRENT_EFFECTIVE_GETTER = null; // cached per refresh — avoids rebuilding predecessor info per WS
 function ptRefreshProdDerived(){
   PROD_TOTALS = computeProdTotals();
   PROD_STOCK = ptComputeStock(PROD_TOTALS);           // "Previous Stock" — day-wise/cumulative production report
+  CURRENT_EFFECTIVE_GETTER = ptMakeEffectiveCurrentProdGetter();
   CURRENT_STOCK = ptComputeCurrentStock();             // "Today Stock" — today's IoT/hourly achieved figure
   ptRenderProdFilesTable();
   if(PT_ROWS && PT_ROWS.length){ renderPtNet(); if(document.getElementById('pt-stage-wrap').classList.contains('active')) renderPtStage(); }
@@ -3949,7 +4011,9 @@ function ptProdChipsHTML(mc){
     const sign = prevStock.value>=0? '+':'';
     html += `<div>Previous Stock (from WS ${prevStock.fromWs.join(', ')}): <span class="${cls}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="ptShowStockDetail('${mc}','previous')">${sign}${Math.round(prevStock.value)}</span></div>`;
   }
-  html += cur ? `<div>IoT: <span class="current"><span class="live-dot"></span>${cur.achieved}/${cur.expected}</span></div>` : `<div>IoT: <span class="muted">no data</span></div>`;
+  if(cur && cur.own) html += `<div>IoT: <span class="current"><span class="live-dot"></span>${cur.achieved}/${cur.expected}</span></div>`;
+  else if(cur) html += `<div>IoT: <span class="muted">No IoT</span> · <span class="current">Production ${cur.achieved}</span></div>`;
+  else html += `<div>IoT: <span class="muted">no data</span></div>`;
   if(todayStock){
     const cls = todayStock.value>=0? 'stock-pos':'stock-neg';
     const sign = todayStock.value>=0? '+':'';
