@@ -52,9 +52,19 @@ async function handlePutState(request, env) {
     return jsonResponse({ error: "Body must include 'state'." }, 400);
   }
   const stateStr = JSON.stringify(body.state);
-  const MAX_BYTES = 20 * 1024 * 1024; // 20 MB safety ceiling
+  // D1 caps a single TEXT column at 2,000,000 bytes — well below our 20 MB sanity ceiling, so
+  // check this specific, realistic limit explicitly rather than only the generous one.
+  const D1_ROW_LIMIT = 2 * 1000 * 1000;
+  const MAX_BYTES = 20 * 1024 * 1024;
   if (stateStr.length > MAX_BYTES) {
     return jsonResponse({ error: "Data is too large to save (over 20 MB)." }, 413);
+  }
+  if (stateStr.length > D1_ROW_LIMIT) {
+    return jsonResponse({
+      error: "The data is too large to save as one piece (" + stateStr.length +
+        " bytes, limit ~2,000,000). This usually means the uploaded Layout Paper file's parsed " +
+        "data is very large — tell Claude this happened so the save format can be split up.",
+    }, 413);
   }
 
   await env.DB.prepare(
@@ -76,9 +86,18 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/api/state") {
-      if (request.method === "GET") return handleGetState(env);
-      if (request.method === "PUT") return handlePutState(request, env);
-      return jsonResponse({ error: "Method not allowed." }, 405);
+      try {
+        if (request.method === "GET") return await handleGetState(env);
+        if (request.method === "PUT") return await handlePutState(request, env);
+        return jsonResponse({ error: "Method not allowed." }, 405);
+      } catch (err) {
+        // Never let an uncaught exception fall through to Cloudflare's default (non-JSON)
+        // error page — the page's own fetch() calls always expect JSON back, so an HTML/plain
+        // error page there shows up client-side as a confusing "Unexpected end of JSON input"
+        // instead of the real problem. Surface the actual message instead.
+        const msg = (err && err.message) ? String(err.message) : String(err);
+        return jsonResponse({ error: "Server error: " + msg }, 500);
+      }
     }
 
     // Everything else (the tool's HTML/CSS/JS) is served from the static assets directory.
