@@ -4091,12 +4091,26 @@ function projSetStatus(msg, isErr){
   el.style.color = isErr? '#f87171' : '#94a3b8';
 }
 
+// Reads a fetch Response as JSON, but never throws a confusing "Unexpected end of JSON input"
+// when the server (or an intermediary) returned something that isn't JSON — e.g. a timeout page,
+// a plain-text error, or an empty body. Falls back to the raw text / status in that case.
+async function readJsonSafely(res){
+  const text = await res.text();
+  if(!text) return { __rawEmpty: true };
+  try{ return JSON.parse(text); }
+  catch(e){ return { __rawText: text.slice(0, 300) }; }
+}
+
 async function projLoad(){
   projSetStatus('Loading…');
   try{
     const res = await fetch('/api/state');
-    if(!res.ok) throw new Error((await res.json()).error || ('HTTP '+res.status));
-    const data = await res.json();
+    const data = await readJsonSafely(res);
+    if(!res.ok){
+      const msg = data.error || data.__rawText || (data.__rawEmpty ? ('HTTP '+res.status+' (empty response)') : ('HTTP '+res.status));
+      throw new Error(msg);
+    }
+    if(data.__rawText || data.__rawEmpty) throw new Error('Server did not return valid data.');
     ptRestoreState(data.state);
     projSetStatus(data.updated_at ? ('Last saved ' + data.updated_at + ' UTC') : 'Nothing saved yet.');
   }catch(err){
@@ -4112,8 +4126,12 @@ async function projSave(){
       headers:{'content-type':'application/json'},
       body: JSON.stringify({ state: ptSerializeState() }),
     });
-    if(!res.ok) throw new Error((await res.json()).error || ('HTTP '+res.status));
-    const data = await res.json();
+    const data = await readJsonSafely(res);
+    if(!res.ok){
+      const msg = data.error || data.__rawText || (data.__rawEmpty ? ('HTTP '+res.status+' (empty response)') : ('HTTP '+res.status));
+      throw new Error(msg);
+    }
+    if(data.__rawText || data.__rawEmpty) throw new Error('Server did not return valid data.');
     projSetStatus('Saved — everyone will see this (' + data.updated_at + ' UTC).');
   }catch(err){
     projSetStatus('Save failed: ' + err.message, true);
