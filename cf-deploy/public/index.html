@@ -3143,11 +3143,20 @@ function ptStageCardHTML(stage, nodesByMc){
   const tagColor = allItems.length? colorForPart(dominantPart(allItems)) : '#94a3b8';
   const hasProd = nodes.some(w=> PROD_TOTALS.has(String(w.mc)));
   let stageTarget=0, stageProd=0, iotAch=0, iotExp=0, anyIot=false;
+  const countedIotDupKeys = new Set();
   nodes.forEach(w=>{
     const t = PROD_TOTALS.get(String(w.mc));
     if(t){ stageTarget += t.target; stageProd += t.prod; }
     const cur = ptCurrentRatio(w.mc);
-    if(cur){ anyIot=true; iotAch += cur.achieved; iotExp += cur.expected; }
+    if(cur){
+      anyIot=true;
+      // Two WS sharing the same letter-group duplicate signature (see parseCurrentProductionWorkbook)
+      // report the SAME live production number — count it once per stage, not once per WS, or the
+      // stage total doubles it.
+      if(cur.dupKey && countedIotDupKeys.has(cur.dupKey)) return;
+      if(cur.dupKey) countedIotDupKeys.add(cur.dupKey);
+      iotAch += cur.achieved; iotExp += cur.expected;
+    }
   });
   const stageStockDet = ptComputeStageStockDetail(stage, nodesByMc);
   const stageTodayStockDet = ptComputeCurrentStageStockDetail(stage, nodesByMc);
@@ -3552,15 +3561,24 @@ function parseProductionReportWorkbook(wb){
   const sub = rows[1].map(h=>String(h).trim().toLowerCase());
   const mcCol = header.findIndex(h=>h.toUpperCase()==='MC');
   if(mcCol<0) throw new Error('Could not find the "MC" column in this production report.');
-  function editedCol(label){
+  // Several fields come as an Actual/Edited pair of columns (e.g. "Target Prod Pcs" /
+  // "Production Qty"): per row, use the Edited value when that cell actually has one; only
+  // fall back to the Actual column for a row where Edited is blank. (Style has no Actual
+  // fallback need here — kept as a single resolved column.)
+  function colPair(label){
     const i = header.findIndex(h=>h===label);
-    if(i<0) return -1;
-    return (sub[i+1]==='edited') ? i+1 : i;
+    if(i<0) return {actual:-1, edited:-1};
+    return (sub[i+1]==='edited') ? {actual:i, edited:i+1} : {actual:i, edited:-1};
   }
-  const styleCol = editedCol('Style');
-  const targetCol = editedCol('Target Prod Pcs');
-  const prodCol = editedCol('Production Qty');
-  if(targetCol<0 || prodCol<0) throw new Error('Could not find "Target Prod Pcs" / "Production Qty" columns.');
+  function resolvedCol(label){ const p = colPair(label); return p.edited>=0 ? p.edited : p.actual; }
+  const styleCol = resolvedCol('Style');
+  const targetPair = colPair('Target Prod Pcs');
+  const prodPair = colPair('Production Qty');
+  if(targetPair.actual<0 || prodPair.actual<0) throw new Error('Could not find "Target Prod Pcs" / "Production Qty" columns.');
+  function editedOrActual(row, pair){
+    if(pair.edited>=0 && row[pair.edited]!=='' && row[pair.edited]!=null) return Number(row[pair.edited])||0;
+    return Number(row[pair.actual])||0;
+  }
   const out = [];
   for(let r=2;r<rows.length;r++){
     const row = rows[r];
@@ -3572,8 +3590,8 @@ function parseProductionReportWorkbook(wb){
     out.push({
       mc: String(mc),
       style: styleCol>=0 ? cleanStr(row[styleCol]) : '',
-      target: Number(row[targetCol])||0,
-      prod: Number(row[prodCol])||0
+      target: editedOrActual(row, targetPair),
+      prod: editedOrActual(row, prodPair)
     });
   }
   return out;
@@ -3612,8 +3630,9 @@ function parseCurrentProductionWorkbook(wb){
   // Fingerprint each row on (mc + target + every hourly value) and skip an exact repeat so it's
   // only counted once; a row that differs in any hourly figure is a distinct real entry and is
   // still counted separately (e.g. two genuinely different shifts for the same machine).
+  const letterRe = /^\(([A-Za-z]+)\)/;
   const seenRowKeys = new Set();
-  const dedupedRows = []; // {mc, target, hourVals}
+  const dedupedRows = []; // {mc, target, hourVals, dupKey}
   for(let r=1;r<rows.length;r++){
     const row = rows[r];
     if(!row || !row.length) continue;
@@ -3626,7 +3645,15 @@ function parseCurrentProductionWorkbook(wb){
     const rowKey = mc + '|' + target + '|' + hourVals.join(',');
     if(seenRowKeys.has(rowKey)) continue; // exact duplicate row — skip, keep only the first
     seenRowKeys.add(rowKey);
-    dedupedRows.push({mc, target, hourVals});
+    // Some operators share a letter prefix in OP Name, e.g. "(K) Md. Jakir Ho (32)" and
+    // "(K) Md. Selim Re (33)" — when two different WS under the same letter report the exact
+    // same hourly figures, the ERP is echoing ONE real production number onto both WS rows
+    // (paired/same operation), not two separate outputs. dupKey captures that signature so a
+    // stage-wide sum can count it once instead of once per WS.
+    const lm = opName.match(letterRe);
+    const letter = lm ? lm[1] : '';
+    const dupKey = letter + '|' + hourVals.join(',');
+    dedupedRows.push({mc, target, hourVals, dupKey});
   }
   // The sheet always has a fixed number of hour columns (e.g. 12), but on a day in progress the
   // shift has only actually reached hour N — the remaining columns are 0 for EVERY operator
@@ -3640,14 +3667,15 @@ function parseCurrentProductionWorkbook(wb){
     const anyNonzero = dedupedRows.some(r=> (r.hourVals[idx]||0) !== 0);
     if(anyNonzero) globalActiveHours = idx+1;
   });
-  dedupedRows.forEach(({mc, target, hourVals})=>{
+  dedupedRows.forEach(({mc, target, hourVals, dupKey})=>{
     let achieved = 0;
     for(let i=0;i<globalActiveHours;i++) achieved += (hourVals[i]||0);
-    if(!out.has(mc)) out.set(mc, {achieved:0, expected:0, activeHours:0});
+    if(!out.has(mc)) out.set(mc, {achieved:0, expected:0, activeHours:0, dupKey:''});
     const e = out.get(mc);
     e.achieved += achieved;
     e.activeHours = globalActiveHours;
     e.expected += target*globalActiveHours;
+    e.dupKey = dupKey;
   });
   return out;
 }
@@ -3881,7 +3909,7 @@ function ptShowStageStockDetail(stageNo, which){
 function ptCurrentRatio(mc){
   const d = CURRENT_PROD.get(String(mc));
   if(!d || !d.activeHours) return null;
-  return {achieved: Math.round(d.achieved), expected: Math.round(d.expected)};
+  return {achieved: Math.round(d.achieved), expected: Math.round(d.expected), dupKey: d.dupKey||''};
 }
 let PROD_TOTALS = new Map(), PROD_STOCK = new Map(), CURRENT_STOCK = new Map();
 function ptRefreshProdDerived(){
