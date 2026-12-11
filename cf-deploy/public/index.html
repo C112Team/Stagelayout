@@ -26,7 +26,7 @@
   .tab-btn:hover{filter:brightness(0.97);}
   #status{font-size:12px;color:var(--muted);}
   #status.err{color:#dc2626;font-weight:600;}
-  #legendNote{font-size:10.5px;color:var(--muted);width:100%;padding:3px 20px 0;}
+  #legendNote,#legendNotePt{font-size:10.5px;color:var(--muted);width:100%;padding:3px 20px 0;line-height:1.3;}
   main{padding:28px;}
   .page{display:none;}
   .page.active{display:block;}
@@ -564,17 +564,20 @@
     <div class="prod-panel-head">
       <span>Production files (by day)</span>
       <button type="button" id="prodAddDayBtn">+ Add day</button>
+      <button type="button" id="prodToggleBtn" style="margin-left:auto;">▸ Show</button>
     </div>
-    <table class="prod-files-table">
-      <thead><tr><th>File</th><th>WS found</th><th>Style</th><th></th></tr></thead>
-      <tbody id="prodFilesBody"></tbody>
-    </table>
-    <input type="file" id="prodFileHiddenInput" accept=".xlsx,.xls" style="display:none;">
-    <div class="prod-current-row">
-      <span>Current production file:</span>
-      <span id="prodCurrentFileName" class="muted">none</span>
-      <button type="button" id="prodCurrentUploadBtn">Upload</button>
-      <input type="file" id="prodCurrentFileInput" accept=".xlsx,.xls" style="display:none;">
+    <div id="prodCollapsibleBody" style="display:none;">
+      <table class="prod-files-table">
+        <thead><tr><th>File</th><th>WS found</th><th>Style</th><th></th></tr></thead>
+        <tbody id="prodFilesBody"></tbody>
+      </table>
+      <input type="file" id="prodFileHiddenInput" accept=".xlsx,.xls" style="display:none;">
+      <div class="prod-current-row">
+        <span>Current production file:</span>
+        <span id="prodCurrentFileName" class="muted">none</span>
+        <button type="button" id="prodCurrentUploadBtn">Upload</button>
+        <input type="file" id="prodCurrentFileInput" accept=".xlsx,.xls" style="display:none;">
+      </div>
     </div>
   </div>
   <div class="tabs">
@@ -3170,7 +3173,7 @@ function ptStageCardHTML(stage, nodesByMc){
     if(!t && !cur && !todayStock) ratioLine = '<span class="muted">No production data</span>';
     else {
       const parts = [];
-      if(t) parts.push(`Tgt/Prod ${Math.round(t.target)}/${Math.round(t.prod)}`);
+      if(t) parts.push(`Prod/Tgt ${Math.round(t.prod)}/${Math.round(t.target)}`);
       parts.push(cur? `<span class="current"><span class="live-dot"></span>IoT ${cur.achieved}/${cur.expected}</span>` : '<span class="muted">No IoT</span>');
       if(prevStock) parts.push(`<span class="${prevStock.value>=0?'stock-pos':'stock-neg'}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="event.stopPropagation();ptShowStockDetail('${w.mc}','previous')">Prev ${prevStock.value>=0?'+':''}${Math.round(prevStock.value)}</span>`);
       if(todayStock) parts.push(`<span class="${todayStock.value>=0?'stock-pos':'stock-neg'}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="event.stopPropagation();ptShowStockDetail('${w.mc}','today')">Today ${todayStock.value>=0?'+':''}${Math.round(todayStock.value)}</span>`);
@@ -3187,9 +3190,9 @@ function ptStageCardHTML(stage, nodesByMc){
     + (addedCount? `<span class="minor-badge" style="background:#dbeafe;color:#1d4ed8;">${addedCount} added</span>` : '');
   const footLeft = hasProd
     ? `<div class="sc-foot-stats">
-         <div class="sc-foot-stat"><span class="sc-foot-label">YTD Target</span><span class="sc-foot-value">${Math.round(stageTarget)}</span></div>
-         <div class="sc-foot-divider"></div>
          <div class="sc-foot-stat"><span class="sc-foot-label">YTD Production</span><span class="sc-foot-value">${Math.round(stageProd)}</span></div>
+         <div class="sc-foot-divider"></div>
+         <div class="sc-foot-stat"><span class="sc-foot-label">YTD Target</span><span class="sc-foot-value">${Math.round(stageTarget)}</span></div>
        </div>`
     : `<span>${nodes.length} WS (${totalSmv.toFixed(2)}m)</span>`;
   const stageStockHTML = stageStockDet.value!=null
@@ -3260,6 +3263,7 @@ function renderPtStage(){
       el.classList.add('stage-dragging');
       ev.dataTransfer.setData('text/plain', el.dataset.stage);
       ev.dataTransfer.effectAllowed = 'move';
+      ptStageDragActive = true;
       ptStageAutoScrollStart();
     });
     el.addEventListener('dragend', ()=>{ el.classList.remove('stage-dragging'); ptStageAutoScrollStop(); });
@@ -3285,11 +3289,20 @@ function renderPtStage(){
    #pt-stage-row wraps via flex with no scroll container of its own, so a long-distance drag (e.g.
    Stage 53 -> near Stage 1/2, several wrapped rows away) needs the WINDOW itself to scroll toward
    the cursor, or the target row is simply unreachable while the mouse button is held down. Started
-   on a stage's dragstart, fed the live cursor Y via dragover, stopped on dragend/drop. */
+   on a stage's dragstart, fed the live cursor Y via dragover, stopped on dragend/drop.
+   IMPORTANT: the cursor Y must be tracked from a document-level dragover listener, not only from
+   each stage-card's own dragover — the whole point of needing to scroll toward the top/bottom edge
+   is that the cursor is typically over the header or empty space there, NOT over any stage card, so
+   a card-only listener never sees those positions and auto-scroll silently does nothing. */
 let ptStageAutoScrollY = null;
 let ptStageAutoScrollRAF = null;
+let ptStageDragActive = false;
+document.addEventListener('dragover', ev=>{
+  if(!ptStageDragActive) return;
+  ptStageAutoScrollY = ev.clientY;
+});
 function ptStageAutoScrollTick(){
-  if(ptStageAutoScrollY==null){ ptStageAutoScrollRAF = null; return; }
+  if(ptStageAutoScrollY==null){ ptStageAutoScrollRAF = requestAnimationFrame(ptStageAutoScrollTick); return; }
   const margin = 110, maxSpeed = 24;
   const vh = window.innerHeight;
   let dy = 0;
@@ -3302,6 +3315,7 @@ function ptStageAutoScrollStart(){
   if(ptStageAutoScrollRAF==null) ptStageAutoScrollRAF = requestAnimationFrame(ptStageAutoScrollTick);
 }
 function ptStageAutoScrollStop(){
+  ptStageDragActive = false;
   ptStageAutoScrollY = null;
   if(ptStageAutoScrollRAF!=null){ cancelAnimationFrame(ptStageAutoScrollRAF); ptStageAutoScrollRAF = null; }
   document.querySelectorAll('.stage-card.stage-drop-target').forEach(el=> el.classList.remove('stage-drop-target'));
@@ -3599,6 +3613,7 @@ function parseCurrentProductionWorkbook(wb){
   // only counted once; a row that differs in any hourly figure is a distinct real entry and is
   // still counted separately (e.g. two genuinely different shifts for the same machine).
   const seenRowKeys = new Set();
+  const dedupedRows = []; // {mc, target, hourVals}
   for(let r=1;r<rows.length;r++){
     const row = rows[r];
     if(!row || !row.length) continue;
@@ -3611,18 +3626,29 @@ function parseCurrentProductionWorkbook(wb){
     const rowKey = mc + '|' + target + '|' + hourVals.join(',');
     if(seenRowKeys.has(rowKey)) continue; // exact duplicate row — skip, keep only the first
     seenRowKeys.add(rowKey);
-    let achieved = 0, activeHours = 0;
-    hourCols.forEach(c=>{
-      const v = Number(row[c])||0;
-      achieved += v;
-      if(row[c]!=='' && row[c]!=null) activeHours += 1;
-    });
+    dedupedRows.push({mc, target, hourVals});
+  }
+  // The sheet always has a fixed number of hour columns (e.g. 12), but on a day in progress the
+  // shift has only actually reached hour N — the remaining columns are 0 for EVERY operator
+  // because that hour hasn't happened yet, not because work stopped. Counting those trailing
+  // zero columns as "active" (worked) hours inflates target (target*activeHours) for everyone.
+  // Fix: find ONE shift-wide "hours elapsed so far" = the highest-indexed hour column that has
+  // a nonzero value for ANY operator in the file, and apply that same count to every operator's
+  // target and achieved sum — not each operator's own per-row count of non-blank cells.
+  let globalActiveHours = 0;
+  hourCols.forEach((c,idx)=>{
+    const anyNonzero = dedupedRows.some(r=> (r.hourVals[idx]||0) !== 0);
+    if(anyNonzero) globalActiveHours = idx+1;
+  });
+  dedupedRows.forEach(({mc, target, hourVals})=>{
+    let achieved = 0;
+    for(let i=0;i<globalActiveHours;i++) achieved += (hourVals[i]||0);
     if(!out.has(mc)) out.set(mc, {achieved:0, expected:0, activeHours:0});
     const e = out.get(mc);
     e.achieved += achieved;
-    e.activeHours += activeHours;
-    e.expected += target*activeHours;
-  }
+    e.activeHours = globalActiveHours;
+    e.expected += target*globalActiveHours;
+  });
   return out;
 }
 function computeProdTotals(){
@@ -3873,7 +3899,7 @@ function ptProdChipsHTML(mc){
   if(!t && !prevStock && !cur && !todayStock) return ''; // nothing at all loaded for this WS — stay hidden, as before
   let html = '';
   if(t){
-    html += `<div>Target/Production (${t.days} day${t.days>1?'s':''}): <b>${Math.round(t.target)}/${Math.round(t.prod)}</b></div>`;
+    html += `<div>Production/Target (${t.days} day${t.days>1?'s':''}): <b>${Math.round(t.prod)}/${Math.round(t.target)}</b></div>`;
   }
   if(prevStock){
     const cls = prevStock.value>=0? 'stock-pos':'stock-neg';
@@ -3946,6 +3972,13 @@ function ptLoadProductionFile(file){
   };
   reader.readAsArrayBuffer(file);
 }
+document.getElementById('prodToggleBtn').addEventListener('click', ()=>{
+  const body = document.getElementById('prodCollapsibleBody');
+  const btn = document.getElementById('prodToggleBtn');
+  const nowHidden = body.style.display !== 'none';
+  body.style.display = nowHidden ? 'none' : '';
+  btn.textContent = nowHidden ? '▸ Show' : '▾ Hide';
+});
 document.getElementById('prodAddDayBtn').addEventListener('click', ()=> document.getElementById('prodFileHiddenInput').click());
 document.getElementById('prodFileHiddenInput').addEventListener('change', ev=>{
   if(ev.target.files[0]) ptLoadProductionFile(ev.target.files[0]);
