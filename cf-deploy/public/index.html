@@ -3803,24 +3803,15 @@ function ptComputeStockFromGetter(getProd, getDupKey){
   });
   return stock;
 }
-function ptComputeStock(prodTotals){
-  return ptComputeStockFromGetter(ws => ((prodTotals.get(ws)||{}).prod)||0);
-}
-/* "Today Stock" — identical pool/merge formula, but fed from the Current-production (hourly IoT)
-   file's "achieved" figure instead of the day-wise production report's cumulative "prod". */
-function ptComputeCurrentStock(){
-  const eff = CURRENT_EFFECTIVE_GETTER || ptMakeEffectiveCurrentProdGetter();
-  return ptComputeStockFromGetter(eff, ws => (CURRENT_PROD.get(ws)||{}).dupKey||'');
-}
-/* A WS with no row in today's IoT file (no device/no live reading) would otherwise reset its
-   production to 0 in every downstream calc — wrongly cutting the flow and making the FULL
-   upstream production look stuck as Stock at that WS, and vanish from everything after it. This
-   getter instead treats such a WS as fully transparent: its "effective" production is whatever
-   its own predecessor(s) effectively produced (pool/merge-grouped the same way Stock is),
-   recursing further back if THEY also have no live reading. A WS with its own live reading
-   always just uses that reading; one with neither a reading nor a predecessor is 0. Memoized per
-   call (predecessor chains can branch/share) with a cycle guard. */
-function ptMakeEffectiveCurrentProdGetter(){
+/* Shared "effective production" resolver — used by BOTH Previous Stock (production-report
+   "prod") and Today Stock (IoT "achieved"). A WS with no row of its own in that data source
+   would otherwise reset to 0 in every downstream calc — wrongly making the FULL upstream
+   production look stuck as Stock at that WS, and vanish from everything after it. Instead this
+   treats such a WS as fully transparent: its effective production = whatever its own
+   predecessor(s) effectively produced (pool/merge-grouped the same way Stock is), recursing
+   further back if THEY also have no row. hasOwn(ws)/ownVal(ws) are swapped in by the caller so
+   the exact same recursion serves either data source. Memoized per call, with a cycle guard. */
+function ptMakeEffectiveProdGetter(hasOwn, ownVal, getDupKey){
   const info = ptBuildWsPredecessorInfo();
   const memo = new Map();
   function resolve(ws, visiting){
@@ -3828,10 +3819,9 @@ function ptMakeEffectiveCurrentProdGetter(){
     if(memo.has(key)) return memo.get(key);
     if(visiting.has(key)) return 0; // cycle guard
     visiting.add(key);
-    const d = CURRENT_PROD.get(key);
     let val;
-    if(d && d.activeHours){
-      val = d.achieved||0;
+    if(hasOwn(key)){
+      val = ownVal(key)||0;
     } else {
       const inner = info.get(key);
       if(!inner || !inner.size){
@@ -3842,9 +3832,8 @@ function ptMakeEffectiveCurrentProdGetter(){
           const norm = String(opName).trim().toLowerCase();
           if(!groups.has(norm)) groups.set(norm, {sum:0, dupKeys:new Set()});
           const g = groups.get(norm);
-          const predD = CURRENT_PROD.get(String(predWs));
-          const dk = predD ? predD.dupKey : '';
-          if(dk && g.dupKeys.has(dk)) { /* already pooled this duplicate-group's number */ }
+          const dk = getDupKey ? getDupKey(predWs) : '';
+          if(dk && g.dupKeys.has(dk)){ /* already pooled this duplicate-group's number */ }
           else {
             if(dk) g.dupKeys.add(dk);
             g.sum += resolve(predWs, visiting);
@@ -3859,6 +3848,28 @@ function ptMakeEffectiveCurrentProdGetter(){
     return val;
   }
   return ws => resolve(ws, new Set());
+}
+function ptMakeEffectivePrevProdGetter(prodTotals){
+  return ptMakeEffectiveProdGetter(ws => prodTotals.has(String(ws)), ws => (prodTotals.get(String(ws))||{}).prod);
+}
+function ptMakeEffectiveCurrentProdGetter(){
+  return ptMakeEffectiveProdGetter(
+    ws => !!((CURRENT_PROD.get(String(ws))||{}).activeHours),
+    ws => (CURRENT_PROD.get(String(ws))||{}).achieved,
+    ws => (CURRENT_PROD.get(String(ws))||{}).dupKey||''
+  );
+}
+/* "Previous Stock" — day-wise/cumulative production-report "prod" figure. A WS with no row in
+   that file is treated as a pass-through of its predecessor(s), same as Today Stock below. */
+function ptComputeStock(prodTotals){
+  const eff = ptMakeEffectivePrevProdGetter(prodTotals);
+  return ptComputeStockFromGetter(eff);
+}
+/* "Today Stock" — identical pool/merge formula, but fed from the Current-production (hourly IoT)
+   file's "achieved" figure instead of the day-wise production report's cumulative "prod". */
+function ptComputeCurrentStock(){
+  const eff = CURRENT_EFFECTIVE_GETTER || ptMakeEffectiveCurrentProdGetter();
+  return ptComputeStockFromGetter(eff, ws => (CURRENT_PROD.get(ws)||{}).dupKey||'');
 }
 /* Stage-level combined Stock: one figure per stage, single-WS stages included — a single-WS
    stage is just the n=1 case of the same "group by operation, pool vs merge" math (so it reads
@@ -3912,7 +3923,8 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
   return {value, mode:'merge', matched, backlog, excess, ownSum, groups:groupList};
 }
 function ptComputeStageStockDetail(stage, nodesByMc){
-  return ptComputeStageStockDetailFromGetter(stage, nodesByMc, ws=> ((PROD_TOTALS.get(ws)||{}).prod)||0);
+  const eff = ptMakeEffectivePrevProdGetter(PROD_TOTALS);
+  return ptComputeStageStockDetailFromGetter(stage, nodesByMc, eff);
 }
 function ptComputeCurrentStageStockDetail(stage, nodesByMc){
   const eff = CURRENT_EFFECTIVE_GETTER || ptMakeEffectiveCurrentProdGetter();
@@ -3927,7 +3939,7 @@ function ptComputeStageStock(stage, nodesByMc){
 /* Shared breakdown renderer — "where the work is coming from, and how much of it" — used by
    the WS popup, the Stage popup's floating detail, and embedded directly inside the Modify
    Stage panel (so the breakdown shows the moment a stage is opened, no extra click needed). */
-function ptStockBreakdownHTML(det, label, which){
+function ptStockBreakdownHTML(det, label, which, ownIsLive){
   if(det.value==null || !det.groups){
     return {sub: 'No external predecessor.', body: ''};
   }
@@ -3935,33 +3947,48 @@ function ptStockBreakdownHTML(det, label, which){
     ? `${det.groups.length} different-process predecessors — bottleneck (matched) logic applies`
     : `Pooled predecessor${det.groups[0].wsKeys.length>1?'s':''} — simple sum`) + ` · source: ${which==='today'?'today\'s IoT/hourly production':'production report (previous)'}`;
   const ownVal = det.ownSum!=null ? det.ownSum : det.own;
+  // ownIsLive===false: this WS/stage has no reading/row of its own in this data source, so
+  // "own production" below isn't a real measurement — it's assumed equal to whatever it
+  // received (pass-through), exactly like every other WS with no data here.
+  const noDataLabel = which==='today' ? 'No IoT device here.' : 'No production report data here.';
+  const noDataExplain = which==='today'
+    ? 'This WS/stage has no live reading today'
+    : "This WS/stage has no row in the previous-day production report";
+  const noDeviceNote = (ownIsLive===false)
+    ? `<div class="psd-note" style="margin:6px 0;padding:6px 8px;background:#fef3c7;border-left:3px solid #d97706;border-radius:4px;font-size:12px;">
+         <b>${noDataLabel}</b> ${noDataExplain}, so its own production (below) isn't measured — it's assumed to simply pass through whatever reached it.
+       </div>`
+    : '';
+  const noDataSuffix = which==='today' ? ' (no device — assumed)' : ' (no data — assumed)';
   const rows = det.groups.map(g=>{
     const isBottleneck = det.mode==='merge' && g.sum===det.matched;
     return `<div class="psd-group-title">${g.opName} ${g.wsKeys.length>1? '(pooled, WS '+g.wsKeys.join(', ')+')' : '(WS '+g.wsKeys[0]+')'}</div>
     <div class="psd-row"><span class="psd-label">Production</span><span class="psd-val ${isBottleneck?'psd-min':''}">${Math.round(g.sum)}${isBottleneck?' ← bottleneck':''}</span></div>`;
   }).join('') + (det.mode==='merge'
     ? `<div class="psd-group-title">This WS' own production</div>
-       <div class="psd-row"><span class="psd-label">Own production</span><span class="psd-val">${Math.round(ownVal)}</span></div>`
+       <div class="psd-row"><span class="psd-label">Own production${ownIsLive===false?noDataSuffix:''}</span><span class="psd-val">${Math.round(ownVal)}</span></div>`
     : '');
   let formula;
   if(det.mode==='pool'){
-    formula = `Pool formula:\n${label} = pooled external predecessor production − own total production\n      = ${Math.round(det.groups[0].sum)} − ${Math.round(ownVal)}\n      = ${det.value>=0?'+':''}${Math.round(det.value)}`;
+    formula = `In plain words: ${label} = how much arrived here from the earlier step(s) − how much this step has produced so far. A positive number means work is piling up waiting to be done; negative means this step has outpaced what's arriving.\n\n`
+      + `Pool formula:\n${label} = incoming production (pooled) − own production${ownIsLive===false?(which==='today'?' (no device — assumed equal to incoming)':' (no data — assumed equal to incoming)'):''}\n      = ${Math.round(det.groups[0].sum)} − ${Math.round(ownVal)}\n      = ${det.value>=0?'+':''}${Math.round(det.value)}`;
   } else {
     // Two separate sources of Stock, both counted — see the WS1/WS2/WS3 example in
     // ptComputeStockFromGetter: (1) matched sets this WS hasn't processed into its own output
     // yet (backlog), and (2) surplus on the non-bottleneck side(s) that the bottleneck can never
     // match at all, regardless of this WS' own pace (excess).
-    formula = `Merge/Join formula (bottlenecked by the shortest side):\n`
-      + `Matched qty = MIN(${det.groups.map(g=>Math.round(g.sum)).join(' , ')}) = ${Math.round(det.matched)}\n\n`
-      + `Backlog (matched but not yet processed by this WS)\n`
-      + `      = matched − own production\n`
+    formula = `In plain words: this step needs ONE piece from EACH side to make a finished output, so it can only go as fast as its slowest side. Whatever the faster side made beyond that can never be used until the slow side catches up — that surplus just sits here as extra stock.\n\n`
+      + `Step 1 — Matched (the most this step could possibly have produced so far)\n`
+      + `      = MIN(${det.groups.map(g=>Math.round(g.sum)).join(' , ')}) = ${Math.round(det.matched)}\n\n`
+      + `Step 2 — Backlog (matched pieces this step hasn't turned into output yet)\n`
+      + `      = matched − own production${ownIsLive===false?(which==='today'?' (no device — assumed = matched)':' (no data — assumed = matched)'):''}\n`
       + `      = ${Math.round(det.matched)} − ${Math.round(ownVal)} = ${Math.round(det.backlog)}\n\n`
-      + `Excess (unmatchable surplus on the other side(s), regardless of this WS' pace)\n`
+      + `Step 3 — Excess (surplus on the faster side(s) that can't be matched yet, regardless of this step's own pace)\n`
       + `      = Σ (each side's production − matched)\n`
       + `      = ${det.groups.map(g=>`(${Math.round(g.sum)} − ${Math.round(det.matched)})`).join(' + ')} = ${Math.round(det.excess)}\n\n`
-      + `${label} = backlog + excess = ${Math.round(det.backlog)} + ${Math.round(det.excess)}\n      = ${det.value>=0?'+':''}${Math.round(det.value)}`;
+      + `Total ${label} = backlog + excess = ${Math.round(det.backlog)} + ${Math.round(det.excess)}\n      = ${det.value>=0?'+':''}${Math.round(det.value)}`;
   }
-  return {sub, body: rows + `<div class="psd-formula">${formula}</div>`};
+  return {sub, body: noDeviceNote + rows + `<div class="psd-formula">${formula}</div>`};
 }
 function ptShowStageStockDetail(stageNo, which){
   which = which || 'previous';
@@ -3970,8 +3997,13 @@ function ptShowStageStockDetail(stageNo, which){
   const nodesByMc = new Map((PT_NET.ordered||[]).map(n=>[String(n.mc), n]));
   const det = which==='today' ? ptComputeCurrentStageStockDetail(stage, nodesByMc) : ptComputeStageStockDetail(stage, nodesByMc);
   const label = which==='today' ? 'Today Stage Stock' : 'Previous Stage Stock';
+  // true only if EVERY WS in the stage has its own row/reading in this data source — if even
+  // one is pass-through, the stage's "own production" total is partly assumed, not fully measured.
+  const ownIsLive = which==='today'
+    ? stage.mcKeys.every(k=> !!((CURRENT_PROD.get(String(k))||{}).activeHours))
+    : stage.mcKeys.every(k=> PROD_TOTALS.has(String(k)));
   document.getElementById('ptStockDetailTitle').textContent = `${label} calculation — Stage ${stageNo}`;
-  const {sub, body} = ptStockBreakdownHTML(det, label, which);
+  const {sub, body} = ptStockBreakdownHTML(det, label, which, ownIsLive);
   document.getElementById('ptStockDetailSub').textContent = sub;
   document.getElementById('ptStockDetailBody').innerHTML = body;
   document.getElementById('ptStockDetail').style.display='block';
@@ -4030,8 +4062,9 @@ function ptShowStockDetail(mc, which){
   which = which || 'previous';
   const stock = (which==='today' ? CURRENT_STOCK : PROD_STOCK).get(String(mc));
   const label = which==='today' ? 'Today Stock' : 'Previous Stock';
+  const ownIsLive = which==='today' ? !!((CURRENT_PROD.get(String(mc))||{}).activeHours) : PROD_TOTALS.has(String(mc));
   document.getElementById('ptStockDetailTitle').textContent = `${label} calculation — WS ${mc}`;
-  const {sub, body} = ptStockBreakdownHTML(stock||{value:null}, label, which);
+  const {sub, body} = ptStockBreakdownHTML(stock||{value:null}, label, which, ownIsLive);
   document.getElementById('ptStockDetailSub').textContent = stock ? sub : 'No predecessor data available.';
   document.getElementById('ptStockDetailBody').innerHTML = body;
   document.getElementById('ptStockDetail').style.display='block';
