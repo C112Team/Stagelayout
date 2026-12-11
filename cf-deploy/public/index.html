@@ -3763,16 +3763,21 @@ function ptBuildWsPredecessorMap(){
    lets the exact same pool/merge formula serve both "Previous Stock" (cumulative production-
    report totals, PROD_TOTALS) and "Today Stock" (today's IoT/hourly achieved figure,
    CURRENT_PROD) without duplicating the grouping logic. */
-function ptComputeStockFromGetter(getProd){
+function ptComputeStockFromGetter(getProd, getDupKey){
   const info = ptBuildWsPredecessorInfo();
   const stock = new Map();
   info.forEach((inner, ws)=>{
     const groups = new Map(); // normalized opName -> {wsKeys:[], sum:0}
     inner.forEach((opName, predWs)=>{
       const norm = String(opName).trim().toLowerCase();
-      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:[], sum:0});
+      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:[], sum:0, dupKeys:new Set()});
       const g = groups.get(norm);
       g.wsKeys.push(predWs);
+      // Two WS that are a duplicate-letter-group pair (see parseCurrentProductionWorkbook) report
+      // the SAME production number echoed to both — count it once per group, not once per WS.
+      const dk = getDupKey ? getDupKey(predWs) : '';
+      if(dk && g.dupKeys.has(dk)) return;
+      if(dk) g.dupKeys.add(dk);
       g.sum += getProd(predWs)||0;
     });
     const groupList = [...groups.values()];
@@ -3799,7 +3804,7 @@ function ptComputeStock(prodTotals){
 /* "Today Stock" — identical pool/merge formula, but fed from the Current-production (hourly IoT)
    file's "achieved" figure instead of the day-wise production report's cumulative "prod". */
 function ptComputeCurrentStock(){
-  return ptComputeStockFromGetter(ws => ((CURRENT_PROD.get(ws)||{}).achieved)||0);
+  return ptComputeStockFromGetter(ws => ((CURRENT_PROD.get(ws)||{}).achieved)||0, ws => (CURRENT_PROD.get(ws)||{}).dupKey||'');
 }
 /* Stage-level combined Stock: one figure per stage, single-WS stages included — a single-WS
    stage is just the n=1 case of the same "group by operation, pool vs merge" math (so it reads
@@ -3809,7 +3814,7 @@ function ptComputeCurrentStock(){
    never contradicts the per-WS figures it's built from. getProd(wsKey) abstracts WHICH production
    figure is used — same function serves Previous (PROD_TOTALS) and Today (CURRENT_PROD) stock.
    Returns {value:null} when none of the stage's WS have any external predecessor. */
-function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd){
+function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKey){
   const nodes = stage.mcKeys.map(k=>nodesByMc.get(String(k))).filter(Boolean);
   const inStageSet = new Set(nodes.map(n=>String(n.mc)));
   const info = ptBuildWsPredecessorInfo();
@@ -3818,17 +3823,27 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd){
   // that outside WS' production once (not once per consumer inside the stage).
   const groups = new Map(); // normalized opName -> {opName, wsKeys:Set, sum:0}
   let ownSum = 0;
+  const ownDupKeys = new Set(); // WS inside THIS stage that are a duplicate-letter-group pair
   nodes.forEach(w=>{
     const wsKey = String(w.mc);
-    ownSum += getProd(wsKey)||0;
+    const ownDk = getDupKey ? getDupKey(wsKey) : '';
+    if(!(ownDk && ownDupKeys.has(ownDk))){
+      if(ownDk) ownDupKeys.add(ownDk);
+      ownSum += getProd(wsKey)||0;
+    }
     const inner = info.get(wsKey);
     if(inner) inner.forEach((opName, predWs)=>{
       if(inStageSet.has(predWs)) return;
       const norm = String(opName).trim().toLowerCase();
-      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:new Set(), sum:0});
+      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:new Set(), sum:0, dupKeys:new Set()});
       const g = groups.get(norm);
       if(!g.wsKeys.has(predWs)){
         g.wsKeys.add(predWs);
+        // Same duplicate-letter-group guard as ptComputeStockFromGetter — two external
+        // predecessor WS reporting an identical echoed number count once, not twice.
+        const dk = getDupKey ? getDupKey(predWs) : '';
+        if(dk && g.dupKeys.has(dk)) return;
+        if(dk) g.dupKeys.add(dk);
         g.sum += getProd(predWs)||0;
       }
     });
@@ -3846,7 +3861,7 @@ function ptComputeStageStockDetail(stage, nodesByMc){
   return ptComputeStageStockDetailFromGetter(stage, nodesByMc, ws=> ((PROD_TOTALS.get(ws)||{}).prod)||0);
 }
 function ptComputeCurrentStageStockDetail(stage, nodesByMc){
-  return ptComputeStageStockDetailFromGetter(stage, nodesByMc, ws=> ((CURRENT_PROD.get(ws)||{}).achieved)||0);
+  return ptComputeStageStockDetailFromGetter(stage, nodesByMc, ws=> ((CURRENT_PROD.get(ws)||{}).achieved)||0, ws=> (CURRENT_PROD.get(ws)||{}).dupKey||'');
 }
 function ptComputeStageStock(stage, nodesByMc){
   return ptComputeStageStockDetail(stage, nodesByMc).value;
