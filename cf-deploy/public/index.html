@@ -3813,21 +3813,46 @@ function ptBuildWsPredecessorMap(){
        excess   = sum over every side of (that side's pooled production − matched) — permanently
                   unmatchable surplus on the non-bottleneck side(s), independent of WS3's own pace
        Stock    = backlog + excess
-     (a pooled side with 2+ WS of the SAME op counts once, at its own summed total — see above).
+     (a pooled side with 2+ WS of the SAME op counts once, at its own STAGE-AVERAGED total — see
+     ptStageAveragedSum below: when those WS are co-members of one stage, they are multiple
+     readings of that one stage's output, the same "stage = average, no exceptions" rule used
+     everywhere else, not separate additive quantities).
    Either way Stock is attached to the CONSUMER WS (the work has already been handed to it; it is
    the consumer's queue that is backed up) — never to the predecessor itself. */
 /* getProd(wsKey) -> a number, abstracts WHICH production figure is being used — this is what
    lets the exact same pool/merge formula serve both "Previous Stock" (cumulative production-
    report totals, PROD_TOTALS) and "Today Stock" (today's IoT/hourly achieved figure,
    CURRENT_PROD) without duplicating the grouping logic. */
+/* Shared by every place that pools 2+ predecessor WS values together (per-WS Stock, stage-level
+   Stock's external-predecessor groups): vals is [{wsKey, val}, ...] after dupKey/noOwnVals dedup.
+   Stage means average, full stop, no exceptions (confirmed repeatedly: Stage5/15/29, the header
+   IoT figure, Supermarket stages) — so 2+ members of this list that are co-members of the SAME
+   stage are not separate additive quantities, they are multiple readings of that ONE stage's own
+   output, and their cluster is averaged, not summed. A WS with no stage-mate in this particular
+   list (or with no stage at all) is its own singleton cluster — its value passes through unchanged.
+   Clusters are then summed across each other, since DIFFERENT stages genuinely are separate,
+   additive upstream sources (a true pool of several distinct earlier stages feeding one WS). */
+function ptStageAveragedSum(vals, mcStage){
+  const byCluster = new Map();
+  vals.forEach(({wsKey, val})=>{
+    const st = mcStage.get(wsKey);
+    const key = st ? ('s'+st.stageNo) : ('w'+wsKey);
+    if(!byCluster.has(key)) byCluster.set(key, []);
+    byCluster.get(key).push(val);
+  });
+  let total = 0;
+  byCluster.forEach(list=>{ total += list.length>1 ? list.reduce((a,b)=>a+b,0)/list.length : list[0]; });
+  return total;
+}
 function ptComputeStockFromGetter(getProd, getDupKey, hasOwn){
   const info = ptBuildWsPredecessorInfo();
+  const mcStage = ptMcStageMap();
   const stock = new Map();
   info.forEach((inner, ws)=>{
-    const groups = new Map(); // normalized opName -> {wsKeys:[], sum:0}
+    const groups = new Map(); // normalized opName -> {wsKeys:[], sum:0, vals:[]}
     inner.forEach((opName, predWs)=>{
       const norm = String(opName).trim().toLowerCase();
-      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:[], sum:0, dupKeys:new Set(), noOwnVals:new Set()});
+      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:[], sum:0, dupKeys:new Set(), noOwnVals:new Set(), vals:[]});
       const g = groups.get(norm);
       g.wsKeys.push(predWs);
       // Two WS that are a duplicate-letter-group pair (see parseCurrentProductionWorkbook) report
@@ -3845,8 +3870,9 @@ function ptComputeStockFromGetter(getProd, getDupKey, hasOwn){
         if(g.noOwnVals.has(val)) return;
         g.noOwnVals.add(val);
       }
-      g.sum += val;
+      g.vals.push({wsKey:predWs, val});
     });
+    groups.forEach(g=>{ g.sum = ptStageAveragedSum(g.vals, mcStage); });
     const groupList = [...groups.values()];
     // A group that resolves to 0 AND has no WS of its own with a live/real reading is not a
     // genuine "this side produced nothing today" bottleneck — it's a Supermarket (start)/no-data
@@ -4010,6 +4036,7 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
   const nodes = stage.mcKeys.map(k=>nodesByMc.get(String(k))).filter(Boolean);
   const inStageSet = new Set(nodes.map(n=>String(n.mc)));
   const info = ptBuildWsPredecessorInfo();
+  const mcStage = ptMcStageMap();
   // Collect the DISTINCT external predecessor WS first, grouped by operation name — a WS inside
   // this stage pulling from the same outside WS as another member of this stage must only count
   // that outside WS' production once (not once per consumer inside the stage).
@@ -4046,11 +4073,12 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
     const g2 = new Map();
     inner.forEach((opName, predWs)=>{
       const norm = String(opName).trim().toLowerCase();
-      if(!g2.has(norm)) g2.set(norm, {wsKeys:[], sum:0});
+      if(!g2.has(norm)) g2.set(norm, {wsKeys:[], sum:0, vals:[]});
       const gg = g2.get(norm);
       gg.wsKeys.push(predWs);
-      gg.sum += getProd(predWs)||0;
+      gg.vals.push({wsKey:predWs, val:getProd(predWs)||0});
     });
+    g2.forEach(gg=>{ gg.sum = ptStageAveragedSum(gg.vals, mcStage); }); // same "stage = average" rule
     const list = [...g2.values()];
     list.forEach(gg=>{ gg.noData = hasOwn ? (gg.sum===0 && !gg.wsKeys.some(k=>hasOwn(k))) : false; });
     const known = list.filter(gg=>!gg.noData);
@@ -4124,7 +4152,7 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
     if(inner) inner.forEach((opName, predWs)=>{
       if(inStageSet.has(predWs)) return;
       const norm = String(opName).trim().toLowerCase();
-      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:new Set(), sum:0, dupKeys:new Set(), noOwnVals:new Set()});
+      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:new Set(), sum:0, dupKeys:new Set(), noOwnVals:new Set(), vals:[]});
       const g = groups.get(norm);
       if(!g.wsKeys.has(predWs)){
         g.wsKeys.add(predWs);
@@ -4141,10 +4169,16 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
           if(g.noOwnVals.has(val)) return;
           g.noOwnVals.add(val);
         }
-        g.sum += val;
+        g.vals.push({wsKey:predWs, val});
       }
     });
   });
+  // Same "stage = average, no exceptions" rule as everywhere else (ptStageAveragedSum) — 2+
+  // external predecessor WS in one group that are co-members of ONE upstream stage (e.g. WS17+
+  // WS18, both "Hand pkt mouth rolling..." inside Stage15) are multiple readings of that stage's
+  // one real output, not two separate additive quantities; this must match what that upstream
+  // stage's OWN card already shows as its Stage Stock/IoT figure, or the two contradict each other.
+  groups.forEach(g=>{ g.sum = ptStageAveragedSum(g.vals, mcStage); });
   // No external predecessor at all (Supermarket/start-of-line stage) -> no Stock figure is possible
   // (nothing upstream to compare against), but ownSum/ownGroupsCount were still genuinely computed
   // above (e.g. a real, deduped IoT reading like WS1+WS3's shared 720) and other callers (the stage
