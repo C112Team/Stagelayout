@@ -4249,9 +4249,13 @@ function ptStockBreakdownHTML(det, label, which, ownIsLive){
       + `Step 2 — Backlog (matched pieces this step hasn't turned into output yet)\n`
       + `      = matched − own production${ownIsLive===false?(which==='today'?' (no device — assumed = matched)':' (no data — assumed = matched)'):''}\n`
       + `      = ${Math.round(det.matched)} − ${Math.round(ownVal)} = ${Math.round(det.backlog)}\n\n`
-      + `Step 3 — Excess (surplus on the faster side(s) that can't be matched yet, regardless of this step's own pace)\n`
-      + `      = Σ (each side's production − matched)\n`
-      + `      = ${knownGroups.map(g=>`(${Math.round(g.sum)} − ${Math.round(det.matched)})`).join(' + ')} = ${Math.round(det.excess)}\n\n`
+      + `Step 3 — Excess (which side this surplus is piling up from — the non-bottleneck side(s), regardless of this step's own pace)\n`
+      + knownGroups.map(g=>{
+          const wsLabel = g.wsKeys.length>1 ? `WS ${g.wsKeys.join(', ')}` : `WS ${g.wsKeys[0]}`;
+          const diff = g.sum - det.matched;
+          return `      ${wsLabel} (${g.opName}): ${Math.round(g.sum)} − ${Math.round(det.matched)} = ${Math.round(diff)}${diff>0?'  ← excess piling up from here':''}`;
+        }).join('\n') + '\n'
+      + `      Total excess = ${Math.round(det.excess)}\n\n`
       + `Total ${label} = backlog + excess = ${Math.round(det.backlog)} + ${Math.round(det.excess)}\n      = ${det.value>=0?'+':''}${Math.round(det.value)}`;
   }
   return {sub, body: noDeviceNote + rows + `<div class="psd-formula">${formula}</div>`, label: displayLabel};
