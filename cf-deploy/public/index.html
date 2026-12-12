@@ -3149,7 +3149,7 @@ function ptStageCardHTML(stage, nodesByMc){
   const allItems = nodes.flatMap(w=>w.items);
   const tagColor = allItems.length? colorForPart(dominantPart(allItems)) : '#94a3b8';
   const hasProd = nodes.some(w=> PROD_TOTALS.has(String(w.mc)));
-  let stageTarget=0, stageProd=0, iotAch=0, iotExp=0, anyIot=false;
+  let stageTarget=0, stageProd=0, iotExpRaw=0, iotCount=0, anyIot=false;
   const countedIotDupKeys = new Set();
   nodes.forEach(w=>{
     const t = PROD_TOTALS.get(String(w.mc));
@@ -3165,15 +3165,21 @@ function ptStageCardHTML(stage, nodesByMc){
       // stage total doubles it.
       if(cur.dupKey && countedIotDupKeys.has(cur.dupKey)) return;
       if(cur.dupKey) countedIotDupKeys.add(cur.dupKey);
-      // No letter tag at all, but this WS runs the exact same operation as another WS in this
-      // same stage — same file quirk, no evidence tag to confirm it. Divide its share by the
-      // group size (see ptBuildIotSameOpDivisors) instead of adding the raw reading in full.
-      const n = (CURRENT_IOT_DIVISORS || ptBuildIotSameOpDivisors()).get(String(w.mc))||1;
-      iotAch += cur.achieved/n; iotExp += cur.expected/n;
+      iotExpRaw += cur.expected;
+      iotCount++;
     }
   });
   const stageStockDet = ptComputeStageStockDetail(stage, nodesByMc);
   const stageTodayStockDet = ptComputeCurrentStageStockDetail(stage, nodesByMc);
+  // This header number must always agree with what the Stock popup below calls "own production" —
+  // showing the raw sum here while the popup (correctly) uses the N-workstations-averaged figure
+  // made the two contradict each other on the same card (e.g. "IoT 1050/1200" at the top next to
+  // "Stock ... own production = 525" underneath). So reuse the SAME figure the Stock calc already
+  // computed (stageTodayStockDet.ownSum) for "achieved" here, and apply the identical divide-by-N
+  // rule to "expected" (ownGroupsCount is exactly how many readings that ownSum was averaged
+  // across — see ptComputeStageStockDetailFromGetter's getSig branch).
+  const iotAch = anyIot ? (stageTodayStockDet.ownSum!=null ? stageTodayStockDet.ownSum : 0) : 0;
+  const iotExp = anyIot ? (stageTodayStockDet.ownGroupsCount>1 ? iotExpRaw/stageTodayStockDet.ownGroupsCount : iotExpRaw) : 0;
   const sharedPredWs = ptStageSharedPredWs(stage, nodesByMc);
   // A stage is a pure "Supermarket" start point when EVERY WS in it has no external predecessor
   // at all — same signal Page 1 uses per-WS, just rolled up to the whole stage.
