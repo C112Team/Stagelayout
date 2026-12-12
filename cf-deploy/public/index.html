@@ -2174,12 +2174,14 @@ function ptRemoveConnRow(key){
   PT_CONN_REMOVED.add(key);
   PT_DIFF = computeProcessTagDiff(PT_ROWS);
   renderPtNet();
+  if(document.getElementById('pt-stage-wrap').classList.contains('active')) renderPtStage();
 }
 document.getElementById('ptBtnClearAll').addEventListener('click', ()=>{
   (window._lastPtConnRows||[]).forEach(r=>{ ptSeverConnection(r.op); PT_CONN_REMOVED.add(r.key); });
   PT_MANUAL_CONN = []; // Clear All also drops every manual Connection-mode edge
   PT_DIFF = computeProcessTagDiff(PT_ROWS);
   renderPtNet();
+  if(document.getElementById('pt-stage-wrap').classList.contains('active')) renderPtStage();
 });
 
 /* ---- All Processes panel — every Process Tag row (incl. Not Entry) in one place, with
@@ -2257,6 +2259,7 @@ function ptMoveRowFromAllProc(rowId, targetMcStr){
   row.matchStatus = 'manual';
   PT_DIFF = computeProcessTagDiff(PT_ROWS);
   renderPtNet();
+  if(document.getElementById('pt-stage-wrap').classList.contains('active')) renderPtStage();
 }
 /* Split from All Processes opens that row's own WS popup with the split editor already expanded —
    same editor as everywhere else, just reached straight from the searchable table. */
@@ -2675,6 +2678,7 @@ function ptAssignNotEntry(rowId){
   row.isNotEntry = false;
   PT_DIFF = computeProcessTagDiff(PT_ROWS);
   renderPtNet();
+  if(document.getElementById('pt-stage-wrap').classList.contains('active')) renderPtStage();
 }
 
 function openPtEditPanel(node){
@@ -2757,7 +2761,8 @@ function ptEditField(rowId, field, value){
   row[field] = cleanStr(value);
   row.matchStatus = 'manual';
   PT_DIFF = computeProcessTagDiff(PT_ROWS);
-  renderPtNet();
+  renderPtNet(); // openPtKey is still set -> this WS's ptEditPanel reopens showing the updated ops table
+  if(document.getElementById('pt-stage-wrap').classList.contains('active')) renderPtStage();
 }
 function ptMoveRow(rowId, targetMcStr){
   if(!targetMcStr) return;
@@ -2767,6 +2772,7 @@ function ptMoveRow(rowId, targetMcStr){
   row.isNotEntry = (row.mc===0);
   PT_DIFF = computeProcessTagDiff(PT_ROWS);
   renderPtNet();
+  if(document.getElementById('pt-stage-wrap').classList.contains('active')) renderPtStage();
 }
 
 /* ---- ptEditPanel minimize / drag — so it can be moved aside while the popup is open, keeping the
@@ -2929,6 +2935,7 @@ function ptApUnselectFromCatalog(rowId){
   const keepMc = PT_AP_TARGET_MC;
   const searchVal = document.getElementById('ptApSearch').value;
   renderPtNet();
+  if(document.getElementById('pt-stage-wrap').classList.contains('active')) renderPtStage();
   if(openPtKey!=null){
     PT_AP_TARGET_MC = keepMc;
     document.getElementById('ptAddSection').style.display = 'block';
@@ -4096,10 +4103,27 @@ function ptRemoveProdFile(id){
   PROD_FILES = PROD_FILES.filter(f=>f.id!==id);
   ptRefreshProdDerived();
 }
+/* Excel's "Single File Web Page" export saves a FRAMESET shell whose real data table lives in a
+   separate companion file (e.g. "<name>_files/sheet001.htm") that is never included when only
+   the .xls/.htm itself is downloaded/uploaded — so the file genuinely contains no data at all,
+   not a parsing problem. Sniff the first couple KB of raw bytes for that telltale frameset
+   markup so the error says exactly what went wrong instead of a generic "looks empty". */
+function ptDetectFramesetExport(arrayBuffer){
+  const head = new TextDecoder('utf-8', {fatal:false}).decode(new Uint8Array(arrayBuffer).slice(0, 4000));
+  return /<frameset[\s>]/i.test(head) && /_files\/sheet\d+\.htm/i.test(head);
+}
+function ptFramesetExportError(){
+  return new Error('This file is just an empty page frame — it has no data in it. It looks like it was '
+    + 'saved as an Excel "Single File Web Page", which splits the real table into a separate companion '
+    + 'file/folder that did not come along with this upload. Please re-export/re-download this report as '
+    + 'a normal Excel file (.xls/.xlsx) instead, or use the report\'s own "Download"/"Export" button rather '
+    + 'than "Save Page As" in the browser, then upload that.');
+}
 function ptLoadProductionFile(file){
   const reader = new FileReader();
   reader.onload = (e)=>{
     try{
+      if(ptDetectFramesetExport(e.target.result)) throw ptFramesetExportError();
       const wb = XLSX.read(new Uint8Array(e.target.result), {type:'array'});
       const rows = parseProductionReportWorkbook(wb);
       const styles = [...new Set(rows.map(r=>r.style))];
@@ -4131,6 +4155,7 @@ document.getElementById('prodCurrentFileInput').addEventListener('change', ev=>{
   const reader = new FileReader();
   reader.onload = (e)=>{
     try{
+      if(ptDetectFramesetExport(e.target.result)) throw ptFramesetExportError();
       const wb = XLSX.read(new Uint8Array(e.target.result), {type:'array'});
       CURRENT_PROD = parseCurrentProductionWorkbook(wb);
       document.getElementById('prodCurrentFileName').textContent = file.name;
