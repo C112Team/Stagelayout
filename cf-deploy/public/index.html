@@ -3845,7 +3845,17 @@ function ptStageAveragedSum(vals, mcStage, avgSameStage){
     byCluster.get(key).push(val);
   });
   let total = 0;
-  byCluster.forEach(list=>{ total += list.length>1 ? list.reduce((a,b)=>a+b,0)/list.length : list[0]; });
+  byCluster.forEach(list=>{
+    // A member resolving to 0 inside a same-stage cluster is usually "nothing reached THIS
+    // particular WS" (e.g. WS30 shows "No production data" while its stage-mate WS31 — pooling
+    // from the exact same upstream — correctly shows the real pass-through 558), not a genuine
+    // zero output. The stage's one true value is 558 either way; folding WS30's placeholder 0
+    // into the average would wrongly drag it down (558 -> 279). Average only the non-zero
+    // (real) readings in the cluster; a cluster that is genuinely all-zero still averages to 0.
+    const real = list.filter(v=>v!==0);
+    const use = real.length ? real : list;
+    total += use.length>1 ? use.reduce((a,b)=>a+b,0)/use.length : use[0];
+  });
   return total;
 }
 function ptComputeStockFromGetter(getProd, getDupKey, hasOwn, avgSameStage){
