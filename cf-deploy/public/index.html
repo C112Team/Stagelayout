@@ -4077,8 +4077,14 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
       } else {
         val = wsOwnMergeValue(wsKey);
         if(!val) return;
-        ownGroupsCount++;
       }
+      // ownGroupsCount here is NOT "how many groups were averaged" (that's the getSig/Today path
+      // above) — in this legacy/Previous path it is only used as the "is there anything real at
+      // all here" signal (ptStockIsPureProduction/ptStockDisplay), so it must count EVERY real
+      // contribution, a genuine own-data WS included, not just a merge-derived no-device one —
+      // otherwise a stage with full real Previous data (e.g. Stage27/WS32,33) wrongly shows as
+      // pure pass-through "Production" instead of a genuine "Stock" figure.
+      ownGroupsCount++;
       const ownDk = getDupKey ? getDupKey(wsKey) : '';
       if(!(ownDk && ownDupKeys.has(ownDk))){
         if(ownDk) ownDupKeys.add(ownDk);
@@ -4199,7 +4205,13 @@ function ptStockBreakdownHTML(det, label, which, ownIsLive){
            ? `, and nothing else here has any data of its own either — so this is shown as <b>Production</b>, not Stock: it is simply the incoming number passed straight through, not a measured backlog.`
            : `, so its own production (below) isn't measured — it's assumed to simply pass through whatever reached it.`}
        </div>`
-    : (det.ownGroupsCount>1
+    // The "averaged across N distinct-op groups" rule only applies to Today's own-production
+    // figure (ptComputeCurrentStageStockDetail's getSig branch) — the Previous/production-report
+    // path always plainly SUMS its WS' own production (ptComputeStageStockDetail has no getSig),
+    // so ownGroupsCount there just means "this many real contributors", not "averaged across
+    // this many groups"; showing the averaging note for Previous would misdescribe a sum as an
+    // average.
+    : (which==='today' && det.ownGroupsCount>1
       ? `<div class="psd-note" style="margin:6px 0;padding:6px 8px;background:#eff6ff;border-left:3px solid #2563eb;border-radius:4px;font-size:12px;">
            This stage has ${det.ownGroupsCount} workstations each reporting their own production for a different step — they're readings of the same stage's one true output, so their total (${Math.round(ownVal*det.ownGroupsCount)}) is averaged across ${det.ownGroupsCount} = <b>${Math.round(ownVal)}</b>, not summed.
          </div>`
