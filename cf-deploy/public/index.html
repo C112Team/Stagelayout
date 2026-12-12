@@ -3825,14 +3825,18 @@ function ptBuildWsPredecessorMap(){
    CURRENT_PROD) without duplicating the grouping logic. */
 /* Shared by every place that pools 2+ predecessor WS values together (per-WS Stock, stage-level
    Stock's external-predecessor groups): vals is [{wsKey, val}, ...] after dupKey/noOwnVals dedup.
-   Stage means average, full stop, no exceptions (confirmed repeatedly: Stage5/15/29, the header
-   IoT figure, Supermarket stages) — so 2+ members of this list that are co-members of the SAME
-   stage are not separate additive quantities, they are multiple readings of that ONE stage's own
-   output, and their cluster is averaged, not summed. A WS with no stage-mate in this particular
-   list (or with no stage at all) is its own singleton cluster — its value passes through unchanged.
-   Clusters are then summed across each other, since DIFFERENT stages genuinely are separate,
-   additive upstream sources (a true pool of several distinct earlier stages feeding one WS). */
-function ptStageAveragedSum(vals, mcStage){
+   "Stage means average" is confirmed, but ONLY for TODAY's live-IoT figure (Stage5/15/29's header,
+   the getSig/Today own-production branch) — the Previous/production-report path was separately
+   confirmed correct as a plain SUM (e.g. Stage27/29's Previous own = 3050/4635, never halved) and
+   stays that way here too, or Previous would silently start giving a different, wrong total from
+   what its own stage card already shows. avgSameStage (true only for Today/getSig-driven callers)
+   is the switch: when true, 2+ members of this list that are co-members of the SAME stage are
+   multiple readings of that ONE stage's own output and their cluster is averaged, not summed; when
+   false, every value is summed individually regardless of which stage it belongs to (Previous's
+   existing, confirmed-correct behaviour, completely unchanged). A WS with no stage-mate in this
+   particular list, or with no stage at all, is its own singleton cluster either way — unaffected. */
+function ptStageAveragedSum(vals, mcStage, avgSameStage){
+  if(!avgSameStage) return vals.reduce((s,v)=>s+v.val, 0);
   const byCluster = new Map();
   vals.forEach(({wsKey, val})=>{
     const st = mcStage.get(wsKey);
@@ -3844,7 +3848,7 @@ function ptStageAveragedSum(vals, mcStage){
   byCluster.forEach(list=>{ total += list.length>1 ? list.reduce((a,b)=>a+b,0)/list.length : list[0]; });
   return total;
 }
-function ptComputeStockFromGetter(getProd, getDupKey, hasOwn){
+function ptComputeStockFromGetter(getProd, getDupKey, hasOwn, avgSameStage){
   const info = ptBuildWsPredecessorInfo();
   const mcStage = ptMcStageMap();
   const stock = new Map();
@@ -3872,7 +3876,7 @@ function ptComputeStockFromGetter(getProd, getDupKey, hasOwn){
       }
       g.vals.push({wsKey:predWs, val});
     });
-    groups.forEach(g=>{ g.sum = ptStageAveragedSum(g.vals, mcStage); });
+    groups.forEach(g=>{ g.sum = ptStageAveragedSum(g.vals, mcStage, avgSameStage); });
     const groupList = [...groups.values()];
     // A group that resolves to 0 AND has no WS of its own with a live/real reading is not a
     // genuine "this side produced nothing today" bottleneck — it's a Supermarket (start)/no-data
@@ -4006,13 +4010,13 @@ function ptMakeEffectiveCurrentProdGetter(){
    that file is treated as a pass-through of its predecessor(s), same as Today Stock below. */
 function ptComputeStock(prodTotals){
   const eff = ptMakeEffectivePrevProdGetter(prodTotals);
-  return ptComputeStockFromGetter(eff, null, ws => prodTotals.has(String(ws)));
+  return ptComputeStockFromGetter(eff, null, ws => prodTotals.has(String(ws)), false);
 }
 /* "Today Stock" — identical pool/merge formula, but fed from the Current-production (hourly IoT)
    file's "achieved" figure instead of the day-wise production report's cumulative "prod". */
 function ptComputeCurrentStock(){
   const eff = CURRENT_EFFECTIVE_GETTER || ptMakeEffectiveCurrentProdGetter();
-  return ptComputeStockFromGetter(eff, ws => (CURRENT_PROD.get(ws)||{}).dupKey||'', ws => !!((CURRENT_PROD.get(String(ws))||{}).activeHours));
+  return ptComputeStockFromGetter(eff, ws => (CURRENT_PROD.get(ws)||{}).dupKey||'', ws => !!((CURRENT_PROD.get(String(ws))||{}).activeHours), true);
 }
 /* Stage-level combined Stock: one figure per stage, single-WS stages included — a single-WS
    stage is just the n=1 case of the same "group by operation, pool vs merge" math (so it reads
@@ -4078,7 +4082,7 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
       gg.wsKeys.push(predWs);
       gg.vals.push({wsKey:predWs, val:getProd(predWs)||0});
     });
-    g2.forEach(gg=>{ gg.sum = ptStageAveragedSum(gg.vals, mcStage); }); // same "stage = average" rule
+    g2.forEach(gg=>{ gg.sum = ptStageAveragedSum(gg.vals, mcStage, !!getSig); }); // "stage=average" only on the Today/getSig path; Previous keeps its confirmed plain sum
     const list = [...g2.values()];
     list.forEach(gg=>{ gg.noData = hasOwn ? (gg.sum===0 && !gg.wsKeys.some(k=>hasOwn(k))) : false; });
     const known = list.filter(gg=>!gg.noData);
@@ -4178,7 +4182,7 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
   // WS18, both "Hand pkt mouth rolling..." inside Stage15) are multiple readings of that stage's
   // one real output, not two separate additive quantities; this must match what that upstream
   // stage's OWN card already shows as its Stage Stock/IoT figure, or the two contradict each other.
-  groups.forEach(g=>{ g.sum = ptStageAveragedSum(g.vals, mcStage); });
+  groups.forEach(g=>{ g.sum = ptStageAveragedSum(g.vals, mcStage, !!getSig); }); // "stage=average" only on the Today/getSig path; Previous keeps its confirmed plain sum
   // No external predecessor at all (Supermarket/start-of-line stage) -> no Stock figure is possible
   // (nothing upstream to compare against), but ownSum/ownGroupsCount were still genuinely computed
   // above (e.g. a real, deduped IoT reading like WS1+WS3's shared 720) and other callers (the stage
