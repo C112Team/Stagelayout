@@ -3969,11 +3969,18 @@ function ptMakeEffectiveProdGetter(hasOwn, ownVal, getDupKey, avgSameStage){
       if(!inner || !inner.size){
         val = 0;
       } else {
-        // Same pool/merge + stage-averaging + no-data-exclusion formula as Stock (ptResolvePooled)
-        // — a no-device WS' own effective production is exactly "whatever arrives here", computed
-        // the identical way everywhere else arrival is computed, not a separate hand-rolled copy.
+        // Same pool/merge + stage-averaging + no-data-exclusion formula as Stock (ptResolvePooled).
+        // POOL (1 source): a no-device WS just relays that one incoming number verbatim — val =
+        // the pooled sum, exactly "whatever arrives here".
+        // MERGE (2+ distinct sources, e.g. WS23 above): a no-device WS needs ONE piece from EACH
+        // side to make one real output, so what it has actually turned into output so far is the
+        // BOTTLENECK (matched) — never matched+excess. The excess is surplus piling up, unmatched,
+        // on the faster side; it was never produced BY this WS, so it must not be folded into this
+        // WS' own effective production (doing so silently canceled this WS' own Stock to a constant
+        // 0 — backlog = matched-(matched+excess) = -excess, Stock = backlog+excess = 0 — always,
+        // regardless of the real bottleneck situation, which is the bug being fixed here).
         const res = ptResolvePooled(inner, w2 => resolve(w2, visiting), getDupKey, hasOwn, mcStage, !!avgSameStage);
-        val = res.value;
+        val = res.mode==='merge' ? res.matched : res.value;
       }
     }
     visiting.delete(key);
