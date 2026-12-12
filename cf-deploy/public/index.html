@@ -3190,6 +3190,13 @@ function ptStageCardHTML(stage, nodesByMc){
   // repeats the same figure — it only ever showed it in the first place for stages where the top
   // line used to stay empty (the old single-WS special case).
   const hasStageStockLine = stageStockDet.value!=null || stageTodayStockDet.value!=null;
+  // Stage-mates of a multi-WS stage are jointly receiving/passing on ONE shared value (the same
+  // "stage = one true figure, however it's split between its WS" principle already applied to the
+  // Stock calc above). A WS that genuinely has no predecessor of its own (ptCurrentRatio -> null,
+  // e.g. WS30 above) should not read as "no production data" when a stage-mate (e.g. WS31) already
+  // resolved that exact shared figure (558) — it should echo it too, not go blank.
+  const stageCurByWs = new Map(nodes.map(w=>[String(w.mc), ptCurrentRatio(w.mc)]));
+  const stageSharedFallback = nodes.length>1 ? [...stageCurByWs.values()].find(c=>c && c.achieved>0) : null;
   const minis = nodes.map(w=>{
     const color = ptStatusColor(w.status);
     const t = PROD_TOTALS.get(String(w.mc));
@@ -3197,7 +3204,8 @@ function ptStageCardHTML(stage, nodesByMc){
     const suppressWsStock = hasStageStockLine || isShared;
     const prevStock = suppressWsStock ? null : PROD_STOCK.get(String(w.mc));
     const todayStock = suppressWsStock ? null : CURRENT_STOCK.get(String(w.mc));
-    const cur = ptCurrentRatio(w.mc);
+    let cur = stageCurByWs.get(String(w.mc));
+    if(!cur && stageSharedFallback) cur = {achieved: stageSharedFallback.achieved, expected: stageSharedFallback.expected, own:false, dupKey:'', borrowed:true};
     let ratioLine;
     if(!t && !cur && !todayStock) ratioLine = '<span class="muted">No production data</span>';
     else {
@@ -3858,60 +3866,81 @@ function ptStageAveragedSum(vals, mcStage, avgSameStage){
   });
   return total;
 }
+/* ptResolvePooled — THE single place that turns a predecessor-info map (predWs -> opName) into a
+   resolved "incoming" figure: group by distinct op name, dedupe duplicate-letter-group/no-device-
+   echo repeats, stage-average same-stage members (only when avgSameStage), exclude no-real-data
+   (noData) groups from the bottleneck math, then decide pool (1 known group, plain sum) vs merge
+   (2+ known groups, MIN-bottleneck + excess). Every place in this file that pools 2+ predecessor
+   WS values together — per-WS Stock, stage-level Stock's external groups, and the "effective
+   production" pass-through resolver — calls this ONE function, so a rule discovered fixing one of
+   them (e.g. "stage = average", or "a 0 with no device is no-data, not a real zero") is fixed
+   everywhere at once instead of having to be hand-copied into 3+ separate implementations. */
+function ptResolvePooled(predInfo, getProd, getDupKey, hasOwn, mcStage, avgSameStage){
+  const groups = new Map(); // normalized opName -> {opName, wsKeys:[], sum:0, vals:[]}
+  predInfo.forEach((opName, predWs)=>{
+    const norm = String(opName).trim().toLowerCase();
+    if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:[], sum:0, dupKeys:new Set(), noOwnVals:new Set(), vals:[]});
+    const g = groups.get(norm);
+    g.wsKeys.push(predWs);
+    // Two WS that are a duplicate-letter-group pair (see parseCurrentProductionWorkbook) report
+    // the SAME production number echoed to both — count it once per group, not once per WS.
+    const dk = getDupKey ? getDupKey(predWs) : '';
+    if(dk && g.dupKeys.has(dk)) return;
+    if(dk) g.dupKeys.add(dk);
+    const val = getProd(predWs)||0;
+    // A predecessor with NO device of its own (hasOwn=false) only relays whatever ITS OWN
+    // predecessor(s) made — if two such no-device WS in this group echo the IDENTICAL number
+    // (both just passing through the SAME upstream source), that is one real quantity seen twice,
+    // not two separate quantities. Same spirit as the dupKey rule above, but for an un-tagged
+    // pass-through echo instead of a tagged letter-group.
+    if(hasOwn && !hasOwn(predWs)){
+      if(g.noOwnVals.has(val)) return;
+      g.noOwnVals.add(val);
+    }
+    g.vals.push({wsKey:predWs, val});
+  });
+  groups.forEach(g=>{ g.sum = ptStageAveragedSum(g.vals, mcStage, avgSameStage); });
+  const groupList = [...groups.values()];
+  // A group that resolves to 0 AND has no WS of its own with a live/real reading is not a
+  // genuine "this side produced nothing today" bottleneck — it's a Supermarket (start)/no-data
+  // side (e.g. a freshly-cut component with no predecessor and no device at all), which carries
+  // NO information, not a measured zero. Letting a no-info 0 act as a hard MIN/bottleneck would
+  // wrongly floor the whole merge at 0 even though the other, real side has real production.
+  // Such a group is excluded from the bottleneck/MIN and Excess math (the real side's own
+  // number is used instead, as a plain pass-through) but still listed, marked noData, so the
+  // breakdown can show it for transparency.
+  groupList.forEach(g=>{ g.noData = hasOwn ? (g.sum===0 && !g.wsKeys.some(k=>hasOwn(k))) : false; });
+  const knownGroups = groupList.filter(g=>!g.noData);
+  if(knownGroups.length<=1){
+    return { mode:'pool', value: knownGroups.length? knownGroups[0].sum : 0, matched:null, excess:null, groups: groupList };
+  }
+  const matched = Math.min(...knownGroups.map(g=>g.sum)); // bottlenecked by the shortest side
+  const excess = knownGroups.reduce((s,g)=> s + (g.sum-matched), 0); // permanently-unmatchable surplus
+  // "value" here is the raw incoming total (matched+excess), nothing subtracted yet — a caller
+  // that needs Stock (incoming - own, split into backlog/excess) uses matched/excess directly; a
+  // caller that just needs "what arrives here" (the effective-production pass-through resolver)
+  // uses value as-is.
+  return { mode:'merge', value: matched+excess, matched, excess, groups: groupList };
+}
 function ptComputeStockFromGetter(getProd, getDupKey, hasOwn, avgSameStage){
   const info = ptBuildWsPredecessorInfo();
   const mcStage = ptMcStageMap();
   const stock = new Map();
   info.forEach((inner, ws)=>{
-    const groups = new Map(); // normalized opName -> {wsKeys:[], sum:0, vals:[]}
-    inner.forEach((opName, predWs)=>{
-      const norm = String(opName).trim().toLowerCase();
-      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:[], sum:0, dupKeys:new Set(), noOwnVals:new Set(), vals:[]});
-      const g = groups.get(norm);
-      g.wsKeys.push(predWs);
-      // Two WS that are a duplicate-letter-group pair (see parseCurrentProductionWorkbook) report
-      // the SAME production number echoed to both — count it once per group, not once per WS.
-      const dk = getDupKey ? getDupKey(predWs) : '';
-      if(dk && g.dupKeys.has(dk)) return;
-      if(dk) g.dupKeys.add(dk);
-      const val = getProd(predWs)||0;
-      // A predecessor with NO device of its own (hasOwn=false) only relays whatever ITS OWN
-      // predecessor(s) made — if two such no-device WS in this group echo the IDENTICAL number
-      // (both just passing through the SAME upstream source, e.g. WS34+WS35 both echoing Stage27's
-      // output), that is one real quantity seen twice, not two separate quantities. Same spirit as
-      // the dupKey rule above, but for an un-tagged pass-through echo instead of a tagged letter-group.
-      if(hasOwn && !hasOwn(predWs)){
-        if(g.noOwnVals.has(val)) return;
-        g.noOwnVals.add(val);
-      }
-      g.vals.push({wsKey:predWs, val});
-    });
-    groups.forEach(g=>{ g.sum = ptStageAveragedSum(g.vals, mcStage, avgSameStage); });
-    const groupList = [...groups.values()];
-    // A group that resolves to 0 AND has no WS of its own with a live/real reading is not a
-    // genuine "this side produced nothing today" bottleneck — it's a Supermarket (start)/no-data
-    // side (e.g. a freshly-cut component with no predecessor and no device at all), which carries
-    // NO information, not a measured zero. Letting a no-info 0 act as a hard MIN/bottleneck would
-    // wrongly floor the whole merge at 0 even though the other, real side has real production.
-    // Such a group is excluded from the bottleneck/MIN and Excess math (the real side's own
-    // number is used instead, as a plain pass-through) but still listed, marked noData, so the
-    // breakdown can show it for transparency.
-    groupList.forEach(g=>{ g.noData = hasOwn ? (g.sum===0 && !g.wsKeys.some(k=>hasOwn(k))) : false; });
-    const knownGroups = groupList.filter(g=>!g.noData);
+    const res = ptResolvePooled(inner, getProd, getDupKey, hasOwn, mcStage, avgSameStage);
     const own = getProd(ws)||0;
     let value, mode, matched=null, backlog=null, excess=null;
-    if(knownGroups.length<=1){
+    if(res.mode==='pool'){
       mode = 'pool';
-      const inSum = knownGroups.length? knownGroups[0].sum : 0;
-      value = inSum - own;
+      value = res.value - own;
     } else {
       mode = 'merge';
-      matched = Math.min(...knownGroups.map(g=>g.sum));
+      matched = res.matched;
       backlog = matched - own; // matched sets this WS hasn't turned into output yet
-      excess = knownGroups.reduce((s,g)=> s + (g.sum-matched), 0); // permanently-unmatchable surplus
+      excess = res.excess;
       value = backlog + excess;
     }
-    stock.set(ws, {value, mode, matched, backlog, excess, own, fromWs:[...inner.keys()], groups: groupList});
+    stock.set(ws, {value, mode, matched, backlog, excess, own, fromWs:[...inner.keys()], groups: res.groups});
   });
   return stock;
 }
@@ -3923,8 +3952,9 @@ function ptComputeStockFromGetter(getProd, getDupKey, hasOwn, avgSameStage){
    predecessor(s) effectively produced (pool/merge-grouped the same way Stock is), recursing
    further back if THEY also have no row. hasOwn(ws)/ownVal(ws) are swapped in by the caller so
    the exact same recursion serves either data source. Memoized per call, with a cycle guard. */
-function ptMakeEffectiveProdGetter(hasOwn, ownVal, getDupKey){
+function ptMakeEffectiveProdGetter(hasOwn, ownVal, getDupKey, avgSameStage){
   const info = ptBuildWsPredecessorInfo();
+  const mcStage = ptMcStageMap();
   const memo = new Map();
   function resolve(ws, visiting){
     const key = String(ws);
@@ -3939,20 +3969,11 @@ function ptMakeEffectiveProdGetter(hasOwn, ownVal, getDupKey){
       if(!inner || !inner.size){
         val = 0;
       } else {
-        const groups = new Map();
-        inner.forEach((opName, predWs)=>{
-          const norm = String(opName).trim().toLowerCase();
-          if(!groups.has(norm)) groups.set(norm, {sum:0, dupKeys:new Set()});
-          const g = groups.get(norm);
-          const dk = getDupKey ? getDupKey(predWs) : '';
-          if(dk && g.dupKeys.has(dk)){ /* already pooled this duplicate-group's number */ }
-          else {
-            if(dk) g.dupKeys.add(dk);
-            g.sum += resolve(predWs, visiting);
-          }
-        });
-        const groupList = [...groups.values()];
-        val = !groupList.length ? 0 : (groupList.length<=1 ? groupList[0].sum : Math.min(...groupList.map(g=>g.sum)));
+        // Same pool/merge + stage-averaging + no-data-exclusion formula as Stock (ptResolvePooled)
+        // — a no-device WS' own effective production is exactly "whatever arrives here", computed
+        // the identical way everywhere else arrival is computed, not a separate hand-rolled copy.
+        const res = ptResolvePooled(inner, w2 => resolve(w2, visiting), getDupKey, hasOwn, mcStage, !!avgSameStage);
+        val = res.value;
       }
     }
     visiting.delete(key);
@@ -3962,7 +3983,7 @@ function ptMakeEffectiveProdGetter(hasOwn, ownVal, getDupKey){
   return ws => resolve(ws, new Set());
 }
 function ptMakeEffectivePrevProdGetter(prodTotals){
-  return ptMakeEffectiveProdGetter(ws => prodTotals.has(String(ws)), ws => (prodTotals.get(String(ws))||{}).prod);
+  return ptMakeEffectiveProdGetter(ws => prodTotals.has(String(ws)), ws => (prodTotals.get(String(ws))||{}).prod, null, false);
 }
 /* Some WS pairs/groups run the EXACT SAME operation at the SAME stage with no letter-group tag
    in the live production file at all (the tag used by the dupKey rule above is simply absent —
@@ -4013,7 +4034,8 @@ function ptMakeEffectiveCurrentProdGetter(){
       const n = div.get(String(ws))||1;
       return (d.achieved||0)/n;
     },
-    ws => (CURRENT_PROD.get(String(ws))||{}).dupKey||''
+    ws => (CURRENT_PROD.get(String(ws))||{}).dupKey||'',
+    true
   );
 }
 /* "Previous Stock" — day-wise/cumulative production-report "prod" figure. A WS with no row in
@@ -4051,10 +4073,6 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
   const inStageSet = new Set(nodes.map(n=>String(n.mc)));
   const info = ptBuildWsPredecessorInfo();
   const mcStage = ptMcStageMap();
-  // Collect the DISTINCT external predecessor WS first, grouped by operation name — a WS inside
-  // this stage pulling from the same outside WS as another member of this stage must only count
-  // that outside WS' production once (not once per consumer inside the stage).
-  const groups = new Map(); // normalized opName -> {opName, wsKeys:Set, sum:0}
   let ownSum = 0;
   let ownGroupsCount = 0; // how many distinct contributing groups ownSum was averaged across (Today path only; 0 = legacy/no-average)
   const ownDupKeys = new Set(); // WS inside THIS stage that are a duplicate-letter-group pair
@@ -4084,20 +4102,13 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
   function wsOwnMergeValue(wsKey){
     const inner = info.get(wsKey);
     if(!inner || !inner.size) return null;
-    const g2 = new Map();
-    inner.forEach((opName, predWs)=>{
-      const norm = String(opName).trim().toLowerCase();
-      if(!g2.has(norm)) g2.set(norm, {wsKeys:[], sum:0, vals:[]});
-      const gg = g2.get(norm);
-      gg.wsKeys.push(predWs);
-      gg.vals.push({wsKey:predWs, val:getProd(predWs)||0});
-    });
-    g2.forEach(gg=>{ gg.sum = ptStageAveragedSum(gg.vals, mcStage, !!getSig); }); // "stage=average" only on the Today/getSig path; Previous keeps its confirmed plain sum
-    const list = [...g2.values()];
-    list.forEach(gg=>{ gg.noData = hasOwn ? (gg.sum===0 && !gg.wsKeys.some(k=>hasOwn(k))) : false; });
-    const known = list.filter(gg=>!gg.noData);
-    if(known.length<=1) return null; // pool (or nothing real) -> echo, not a separate quantity
-    const predSig = known.map(gg=>gg.wsKeys.slice().sort().join(',')).sort().join('|');
+    // Same single formula as everywhere else (ptResolvePooled) — pool (1 known group) means this
+    // WS is only echoing ONE outside source verbatim, not a separate quantity; merge (2+ known
+    // groups) means this WS itself sits at a real bottleneck, so its own resolved value IS new
+    // information (and must match what getProd(wsKey) already gives the per-WS Stock popup).
+    const res = ptResolvePooled(inner, getProd, getDupKey, hasOwn, mcStage, !!getSig);
+    if(res.mode!=='merge') return null; // pool (or nothing real) -> echo, not a separate quantity
+    const predSig = res.groups.filter(g=>!g.noData).map(g=>g.wsKeys.slice().sort().join(',')).sort().join('|');
     return {value: getProd(wsKey)||0, predSig}; // merge -> wsKey's own bottleneck-resolved production is real
   }
   const mergeEchoSeen = new Set(); // predSig values already counted via wsOwnMergeValue, stage-wide
@@ -4160,56 +4171,33 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
       }
     });
   }
+  // Merge every stage member's own predecessor map into ONE external-only predecessor map first
+  // (a WS inside this stage pulling from the same outside WS as another member of this stage must
+  // only count that outside WS' production once, not once per consumer inside the stage — a Map
+  // naturally keeps only the first opName seen per predWs, same as the old wsKeys-Set guard did),
+  // then resolve it with the SAME single formula (ptResolvePooled) used by per-WS Stock and the
+  // effective-production resolver — one pool/merge + stage-average + no-data-exclusion rule, not
+  // a separate hand-copied implementation that can drift out of sync with the other two.
+  const externalPredInfo = new Map();
   nodes.forEach(w=>{
     const wsKey = String(w.mc);
     const inner = info.get(wsKey);
     if(inner) inner.forEach((opName, predWs)=>{
       if(inStageSet.has(predWs)) return;
-      const norm = String(opName).trim().toLowerCase();
-      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:new Set(), sum:0, dupKeys:new Set(), noOwnVals:new Set(), vals:[]});
-      const g = groups.get(norm);
-      if(!g.wsKeys.has(predWs)){
-        g.wsKeys.add(predWs);
-        // Same duplicate-letter-group guard as ptComputeStockFromGetter — two external
-        // predecessor WS reporting an identical echoed number count once, not twice.
-        const dk = getDupKey ? getDupKey(predWs) : '';
-        if(dk && g.dupKeys.has(dk)) return;
-        if(dk) g.dupKeys.add(dk);
-        const val = getProd(predWs)||0;
-        // Same no-device pass-through echo dedup as ptComputeStockFromGetter — two external
-        // predecessor WS with no device of their own, both only relaying the SAME upstream
-        // number, are one real quantity, not two (e.g. WS34+WS35 both echoing Stage27's output).
-        if(hasOwn && !hasOwn(predWs)){
-          if(g.noOwnVals.has(val)) return;
-          g.noOwnVals.add(val);
-        }
-        g.vals.push({wsKey:predWs, val});
-      }
+      if(!externalPredInfo.has(predWs)) externalPredInfo.set(predWs, opName);
     });
   });
-  // Same "stage = average, no exceptions" rule as everywhere else (ptStageAveragedSum) — 2+
-  // external predecessor WS in one group that are co-members of ONE upstream stage (e.g. WS17+
-  // WS18, both "Hand pkt mouth rolling..." inside Stage15) are multiple readings of that stage's
-  // one real output, not two separate additive quantities; this must match what that upstream
-  // stage's OWN card already shows as its Stage Stock/IoT figure, or the two contradict each other.
-  groups.forEach(g=>{ g.sum = ptStageAveragedSum(g.vals, mcStage, !!getSig); }); // "stage=average" only on the Today/getSig path; Previous keeps its confirmed plain sum
   // No external predecessor at all (Supermarket/start-of-line stage) -> no Stock figure is possible
   // (nothing upstream to compare against), but ownSum/ownGroupsCount were still genuinely computed
   // above (e.g. a real, deduped IoT reading like WS1+WS3's shared 720) and other callers (the stage
   // card's header "IoT ach/exp" line) rely on them even when there's no Stock value — losing them
   // here made the header fall back to 0 for every Supermarket stage.
-  if(!groups.size) return {value:null, ownSum, ownGroupsCount};
-  const groupList = [...groups.values()].map(g=>({opName:g.opName, wsKeys:[...g.wsKeys], sum:g.sum}));
-  // Same "no real information at all" exclusion as ptComputeStockFromGetter — a Supermarket
-  // (start)/no-device external group resolving to 0 is not a genuine competing bottleneck side.
-  groupList.forEach(g=>{ g.noData = hasOwn ? (g.sum===0 && !g.wsKeys.some(k=>hasOwn(k))) : false; });
-  const knownGroups = groupList.filter(g=>!g.noData);
-  if(knownGroups.length<=1) return {value: (knownGroups.length? knownGroups[0].sum : 0) - ownSum, mode:'pool', ownSum, ownGroupsCount, groups:groupList}; // pool: unchanged old formula
-  const matched = Math.min(...knownGroups.map(g=>g.sum)); // merge: bottlenecked by the shortest side
-  const backlog = matched - ownSum;
-  const excess = knownGroups.reduce((s,g)=> s + (g.sum-matched), 0);
-  const value = backlog + excess;
-  return {value, mode:'merge', matched, backlog, excess, ownSum, ownGroupsCount, groups:groupList};
+  if(!externalPredInfo.size) return {value:null, ownSum, ownGroupsCount};
+  const res = ptResolvePooled(externalPredInfo, getProd, getDupKey, hasOwn, mcStage, !!getSig);
+  if(res.mode==='pool') return {value: res.value - ownSum, mode:'pool', ownSum, ownGroupsCount, groups:res.groups};
+  const backlog = res.matched - ownSum;
+  const value = backlog + res.excess;
+  return {value, mode:'merge', matched:res.matched, backlog, excess:res.excess, ownSum, ownGroupsCount, groups:res.groups};
 }
 function ptComputeStageStockDetail(stage, nodesByMc){
   const eff = ptMakeEffectivePrevProdGetter(PROD_TOTALS);
