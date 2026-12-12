@@ -3568,6 +3568,7 @@ function ptMoveMcToStage(mcKey, targetStageNoStr){
 let PROD_FILES = []; // [{id, name, rows:[{mc,style,target,prod}], styles:[...], selectedStyle}]
 let PROD_FILE_SEQ = 0;
 let CURRENT_PROD = new Map(); // mc -> {achieved, expected, activeHours}
+let CURRENT_PROD_FILE_NAME = ''; // display name of the uploaded current-production file (save/restore only — cosmetic)
 
 function parseProductionReportWorkbook(wb){
   const sheetName = wb.SheetNames[0];
@@ -4067,6 +4068,13 @@ let PROD_TOTALS = new Map(), PROD_STOCK = new Map(), CURRENT_STOCK = new Map();
 let CURRENT_EFFECTIVE_GETTER = null; // cached per refresh — avoids rebuilding predecessor info per WS
 let CURRENT_IOT_DIVISORS = null; // cached per refresh — see ptBuildIotSameOpDivisors (null, not an empty Map, so the "||" fallback below actually rebuilds it when stale)
 function ptRefreshProdDerived(){
+  // PROD_STOCK/CURRENT_EFFECTIVE_GETTER both resolve predecessor chains via
+  // ptBuildWsPredecessorInfo(), which needs PT_NET (built by renderPtNet(), called further
+  // below in this same function) — so after ptRestoreState sets PT_NET=null and calls straight
+  // into this function, every pass-through/Stock figure would silently resolve to 0 (every WS
+  // reads as having no predecessor at all) unless PT_NET is rebuilt here FIRST, before anything
+  // that depends on it runs.
+  if(PT_ROWS && PT_ROWS.length) PT_NET = buildPtNodes(PT_ROWS);
   PROD_TOTALS = computeProdTotals();
   PROD_STOCK = ptComputeStock(PROD_TOTALS);           // "Previous Stock" — day-wise/cumulative production report
   CURRENT_IOT_DIVISORS = ptBuildIotSameOpDivisors();
@@ -4198,6 +4206,7 @@ document.getElementById('prodCurrentFileInput').addEventListener('change', ev=>{
       if(ptDetectFramesetExport(e.target.result)) throw ptFramesetExportError();
       const wb = XLSX.read(new Uint8Array(e.target.result), {type:'array'});
       CURRENT_PROD = parseCurrentProductionWorkbook(wb);
+      CURRENT_PROD_FILE_NAME = file.name;
       document.getElementById('prodCurrentFileName').textContent = file.name;
       document.getElementById('prodCurrentFileName').classList.remove('muted');
       ptRefreshProdDerived();
@@ -4269,6 +4278,7 @@ function ptSerializeState(){
       PROD_FILES: PROD_FILES || [],
       PROD_FILE_SEQ: PROD_FILE_SEQ || 0,
       CURRENT_PROD: Array.from((CURRENT_PROD || new Map()).entries()),
+      CURRENT_PROD_FILE_NAME: CURRENT_PROD_FILE_NAME || '',
     },
   };
 }
@@ -4291,6 +4301,10 @@ function ptRestoreState(state){
   PROD_FILES = prod.PROD_FILES || [];
   PROD_FILE_SEQ = prod.PROD_FILE_SEQ || 0;
   CURRENT_PROD = new Map(prod.CURRENT_PROD || []);
+  CURRENT_PROD_FILE_NAME = prod.CURRENT_PROD_FILE_NAME || '';
+  const curFileNameEl = document.getElementById('prodCurrentFileName');
+  if(CURRENT_PROD_FILE_NAME){ curFileNameEl.textContent = CURRENT_PROD_FILE_NAME; curFileNameEl.classList.remove('muted'); }
+  else { curFileNameEl.textContent = 'none'; curFileNameEl.classList.add('muted'); }
 
   // Transient/derived — always recomputed, never trusted from a saved snapshot.
   openWsKey = null; openStageIdx = null; openPtKey = null; openPtStageIdx = null;
