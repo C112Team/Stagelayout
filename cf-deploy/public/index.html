@@ -3718,18 +3718,40 @@ function computeProdTotals(){
    WS contributes, because that is what tells "pool" (same op split across machines — their
    production simply adds up) apart from "merge/join" (different parts, each needing exactly
    one piece per output — see ptComputeStock below). */
+/* mc -> the Stage object it currently belongs to (undefined if PT_STAGES isn't built/synced yet —
+   callers must then skip the same-stage check below rather than wrongly treat "unknown" as
+   "different stage"). Two WS inside the SAME stage are not a real producer/consumer pair to each
+   other — their PreTask link (if any) only exists because several WS sit at one line station;
+   see the note at ptBuildWsPredecessorInfo below. */
+function ptMcStageMap(){
+  const m = new Map();
+  (PT_STAGES||[]).forEach(s=> (s.mcKeys||[]).forEach(mc=> m.set(String(mc), s)));
+  return m;
+}
+/* A WS' own PreTask chain can reach another WS that sits in the SAME stage as it (e.g. two WS
+   doing different steps of one shared station, each one's PreTask referencing the other's
+   earlier op) — that is an INTERNAL hand-off, not incoming stock from outside, and per-WS it can
+   even look like a cycle (WS A's chain reaches WS B, and separately WS B's chain reaches WS A)
+   even though the underlying per-OPERATION chain has no such cycle. We always think stage-wise:
+   a stage's real input only ever comes from a genuinely earlier STAGE (see
+   ptComputeStageStockDetailFromGetter, which already excludes same-stage predecessors for the
+   stage's own combined figure) — so the same exclusion belongs here too, at the per-WS level,
+   or a per-WS card ends up showing a same-stage hand-off as if it were real incoming production. */
 function ptBuildWsPredecessorInfo(){
   const map = new Map(); // ownWs -> Map(predWs -> opName)
   if(!PT_ROWS || !PT_NET) return map;
+  const mcStage = ptMcStageMap();
   PT_ROWS.forEach(it=>{
     if(it.isNotEntry || it.mc==null) return;
     const ownWs = String(it.mc);
+    const ownStage = mcStage.get(ownWs);
     const preKeys = splitList(it.preTask);
     if(!preKeys.length) return;
     preKeys.forEach(pk=>{
       (PT_NET.seqToOps.get(pk)||[]).forEach(predRow=>{
         const fromWs = String(predRow.mc);
         if(fromWs===ownWs) return;
+        if(ownStage && mcStage.get(fromWs)===ownStage) return; // same stage -> internal, not stock
         if(!map.has(ownWs)) map.set(ownWs, new Map());
         const inner = map.get(ownWs);
         if(!inner.has(fromWs)) inner.set(fromWs, predRow.operation||'');
@@ -3982,8 +4004,15 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
     ownGroupsCount = vals.length;
     ownSum = vals.length ? (vals.length>1 ? vals.reduce((a,b)=>a+b,0)/vals.length : vals[0]) : 0;
   } else {
+    // Legacy path (Previous/production-report — no getSig). Only WS with a REAL row of their own
+    // in this data source counts toward "own production" here — a no-device WS's getProd() is
+    // just a recursive pass-through placeholder (see ptMakeEffectiveProdGetter), never a real
+    // measurement, so summing it in would double-count the very same external production it is
+    // only passing through (e.g. two no-device WS in one stage, both transparently passing
+    // through the same upstream 2330, would otherwise make ownSum 2330+2330 instead of 0).
     nodes.forEach(w=>{
       const wsKey = String(w.mc);
+      if(hasOwn && !hasOwn(wsKey)) return;
       const ownDk = getDupKey ? getDupKey(wsKey) : '';
       if(!(ownDk && ownDupKeys.has(ownDk))){
         if(ownDk) ownDupKeys.add(ownDk);
@@ -4147,6 +4176,13 @@ function ptRefreshProdDerived(){
   // reads as having no predecessor at all) unless PT_NET is rebuilt here FIRST, before anything
   // that depends on it runs.
   if(PT_ROWS && PT_ROWS.length) PT_NET = buildPtNodes(PT_ROWS);
+  // Same reasoning as the PT_NET rebuild above: ptBuildWsPredecessorInfo() needs PT_STAGES synced
+  // to this PT_ROWS (so it can tell "same stage" predecessors from real cross-stage ones) BEFORE
+  // the Stock calcs below run — renderPtStage() normally syncs it, but only at the END of this
+  // function, too late for the very same pass's own Stock numbers (and PT_STAGES may be null
+  // right after a fresh upload). ptSyncStages is safe to call again later; this just guarantees
+  // it is never stale/missing for the calcs that are about to read it.
+  if(PT_ROWS && PT_ROWS.length) ptSyncStages(buildPtNodes(PT_ROWS).ordered);
   PROD_TOTALS = computeProdTotals();
   PROD_STOCK = ptComputeStock(PROD_TOTALS);           // "Previous Stock" — day-wise/cumulative production report
   CURRENT_IOT_DIVISORS = ptBuildIotSameOpDivisors();
