@@ -4025,9 +4025,18 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
   //     (this was the WS23/Stage20 bug: stage ownSum silently used 0, popup correctly used 1518).
   // So: only a MERGE-resolved no-device WS contributes (its matched value); a POOL/no-predecessor
   // no-device WS still contributes nothing, exactly as before.
+  // wsOwnMergeValue returns null when this WS contributes nothing (pool/no predecessor), or
+  // {value, predSig} when it's a genuine merge. predSig is a canonical fingerprint of exactly
+  // WHICH outside WS fed this merge (all known groups' member WS, sorted) — two stage members
+  // with the SAME predSig are not two separate measurements, they are two parallel operators
+  // (e.g. WS5 + WS6, both doing the identical op, splitting the SAME incoming flow from the SAME
+  // WS4+WS51) independently re-deriving the identical bottleneck estimate from the identical
+  // upstream input. That is one real quantity seen twice (same root cause as the noOwnVals /
+  // dupKey echo-dedup rules elsewhere in this function), not two WS each contributing their own
+  // 570 — so it must be counted once per distinct predSig, not once per WS.
   function wsOwnMergeValue(wsKey){
     const inner = info.get(wsKey);
-    if(!inner || !inner.size) return 0;
+    if(!inner || !inner.size) return null;
     const g2 = new Map();
     inner.forEach((opName, predWs)=>{
       const norm = String(opName).trim().toLowerCase();
@@ -4039,9 +4048,11 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
     const list = [...g2.values()];
     list.forEach(gg=>{ gg.noData = hasOwn ? (gg.sum===0 && !gg.wsKeys.some(k=>hasOwn(k))) : false; });
     const known = list.filter(gg=>!gg.noData);
-    if(known.length<=1) return 0; // pool (or nothing real) -> echo, not a separate quantity
-    return getProd(wsKey)||0; // merge -> wsKey's own bottleneck-resolved production is real
+    if(known.length<=1) return null; // pool (or nothing real) -> echo, not a separate quantity
+    const predSig = known.map(gg=>gg.wsKeys.slice().sort().join(',')).sort().join('|');
+    return {value: getProd(wsKey)||0, predSig}; // merge -> wsKey's own bottleneck-resolved production is real
   }
+  const mergeEchoSeen = new Set(); // predSig values already counted via wsOwnMergeValue, stage-wide
   if(getSig){
     const sigGroups = new Map(); // op-signature -> summed production of that signature's members
     nodes.forEach(w=>{
@@ -4050,8 +4061,11 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
       if(hasOwn && hasOwn(wsKey)){
         val = getProd(wsKey)||0;
       } else {
-        val = wsOwnMergeValue(wsKey);
-        if(!val) return; // no real own contribution (no device, and pool/no predecessor)
+        const mv = wsOwnMergeValue(wsKey);
+        if(!mv) return; // no real own contribution (no device, and pool/no predecessor)
+        if(mergeEchoSeen.has(mv.predSig)) return; // same upstream merge already counted via another WS here
+        mergeEchoSeen.add(mv.predSig);
+        val = mv.value;
       }
       const ownDk = getDupKey ? getDupKey(wsKey) : '';
       if(ownDk && ownDupKeys.has(ownDk)) return;
@@ -4075,8 +4089,11 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
       if(hasOwn && hasOwn(wsKey)){
         val = getProd(wsKey)||0;
       } else {
-        val = wsOwnMergeValue(wsKey);
-        if(!val) return;
+        const mv = wsOwnMergeValue(wsKey);
+        if(!mv) return;
+        if(mergeEchoSeen.has(mv.predSig)) return; // same upstream merge already counted via another WS here
+        mergeEchoSeen.add(mv.predSig);
+        val = mv.value;
       }
       // ownGroupsCount here is NOT "how many groups were averaged" (that's the getSig/Today path
       // above) — in this legacy/Previous path it is only used as the "is there anything real at
