@@ -3989,34 +3989,78 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
   let ownSum = 0;
   let ownGroupsCount = 0; // how many distinct contributing groups ownSum was averaged across (Today path only; 0 = legacy/no-average)
   const ownDupKeys = new Set(); // WS inside THIS stage that are a duplicate-letter-group pair
+  // A WS with no device of its own (hasOwn=false) has no REAL measurement — but its effective
+  // production (getProd, via ptMakeEffectiveProdGetter) can still mean two very different things:
+  //   - POOL: it only echoes ONE outside source verbatim (e.g. WS31 passing through WS29's 863).
+  //     That number is identical to the external input already counted elsewhere in this same
+  //     Stock formula, so folding it into ownSum too would cancel the stage's whole Stock to 0 —
+  //     wrong, since nothing here actually confirms any of that input was turned into output.
+  //   - MERGE: the WS itself sits at the bottleneck of 2+ DISTINCT upstream groups (e.g. WS23
+  //     merging a 1760-side and a 1518-side down to matched=1518). That resolved number is a new,
+  //     meaningful "kept pace with the bottleneck" estimate, not a mere echo — and the per-WS Stock
+  //     popup already uses exactly this number as that WS' own production. The stage-level figure
+  //     must use the same number for the same WS, or the two displays contradict each other
+  //     (this was the WS23/Stage20 bug: stage ownSum silently used 0, popup correctly used 1518).
+  // So: only a MERGE-resolved no-device WS contributes (its matched value); a POOL/no-predecessor
+  // no-device WS still contributes nothing, exactly as before.
+  function wsOwnMergeValue(wsKey){
+    const inner = info.get(wsKey);
+    if(!inner || !inner.size) return 0;
+    const g2 = new Map();
+    inner.forEach((opName, predWs)=>{
+      const norm = String(opName).trim().toLowerCase();
+      if(!g2.has(norm)) g2.set(norm, {wsKeys:[], sum:0});
+      const gg = g2.get(norm);
+      gg.wsKeys.push(predWs);
+      gg.sum += getProd(predWs)||0;
+    });
+    const list = [...g2.values()];
+    list.forEach(gg=>{ gg.noData = hasOwn ? (gg.sum===0 && !gg.wsKeys.some(k=>hasOwn(k))) : false; });
+    const known = list.filter(gg=>!gg.noData);
+    if(known.length<=1) return 0; // pool (or nothing real) -> echo, not a separate quantity
+    return getProd(wsKey)||0; // merge -> wsKey's own bottleneck-resolved production is real
+  }
   if(getSig){
     const sigGroups = new Map(); // op-signature -> summed production of that signature's members
     nodes.forEach(w=>{
       const wsKey = String(w.mc);
-      if(hasOwn && !hasOwn(wsKey)) return; // only WS with a real reading of their own contribute
+      let val;
+      if(hasOwn && hasOwn(wsKey)){
+        val = getProd(wsKey)||0;
+      } else {
+        val = wsOwnMergeValue(wsKey);
+        if(!val) return; // no real own contribution (no device, and pool/no predecessor)
+      }
       const ownDk = getDupKey ? getDupKey(wsKey) : '';
       if(ownDk && ownDupKeys.has(ownDk)) return;
       if(ownDk) ownDupKeys.add(ownDk);
       const sig = getSig(wsKey) || wsKey; // no signature found -> treat as its own singleton group
-      sigGroups.set(sig, (sigGroups.get(sig)||0) + (getProd(wsKey)||0));
+      sigGroups.set(sig, (sigGroups.get(sig)||0) + val);
     });
     const vals = [...sigGroups.values()];
     ownGroupsCount = vals.length;
     ownSum = vals.length ? (vals.length>1 ? vals.reduce((a,b)=>a+b,0)/vals.length : vals[0]) : 0;
   } else {
     // Legacy path (Previous/production-report — no getSig). Only WS with a REAL row of their own
-    // in this data source counts toward "own production" here — a no-device WS's getProd() is
-    // just a recursive pass-through placeholder (see ptMakeEffectiveProdGetter), never a real
-    // measurement, so summing it in would double-count the very same external production it is
-    // only passing through (e.g. two no-device WS in one stage, both transparently passing
-    // through the same upstream 2330, would otherwise make ownSum 2330+2330 instead of 0).
+    // in this data source, or a no-device WS whose own effective production is a genuine MERGE
+    // (see wsOwnMergeValue above), counts toward "own production" here — a no-device WS that is
+    // just a POOL pass-through placeholder is never summed in (e.g. two no-device WS in one stage,
+    // both transparently passing through the same upstream 2330, would otherwise make ownSum
+    // 2330+2330 instead of 0).
     nodes.forEach(w=>{
       const wsKey = String(w.mc);
-      if(hasOwn && !hasOwn(wsKey)) return;
+      let val;
+      if(hasOwn && hasOwn(wsKey)){
+        val = getProd(wsKey)||0;
+      } else {
+        val = wsOwnMergeValue(wsKey);
+        if(!val) return;
+        ownGroupsCount++;
+      }
       const ownDk = getDupKey ? getDupKey(wsKey) : '';
       if(!(ownDk && ownDupKeys.has(ownDk))){
         if(ownDk) ownDupKeys.add(ownDk);
-        ownSum += getProd(wsKey)||0;
+        ownSum += val;
       }
     });
   }
