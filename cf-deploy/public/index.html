@@ -4054,7 +4054,12 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
   }
   const mergeEchoSeen = new Set(); // predSig values already counted via wsOwnMergeValue, stage-wide
   if(getSig){
-    const sigGroups = new Map(); // op-signature -> summed production of that signature's members
+    // Today/live-IoT path: EVERY contributing WS in this stage is one reading of the stage's own
+    // single true output — same op or different op makes no difference here. Add up every WS'
+    // own number, then divide by however many WS contributed — one uniform rule, no special-case
+    // "same op -> just sum, don't divide" exception. (getSig/op-signature is no longer used to
+    // group/collapse same-op WS before dividing — every contributing WS counts as its own reading.)
+    const vals = [];
     nodes.forEach(w=>{
       const wsKey = String(w.mc);
       let val;
@@ -4070,10 +4075,8 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
       const ownDk = getDupKey ? getDupKey(wsKey) : '';
       if(ownDk && ownDupKeys.has(ownDk)) return;
       if(ownDk) ownDupKeys.add(ownDk);
-      const sig = getSig(wsKey) || wsKey; // no signature found -> treat as its own singleton group
-      sigGroups.set(sig, (sigGroups.get(sig)||0) + val);
+      vals.push(val);
     });
-    const vals = [...sigGroups.values()];
     ownGroupsCount = vals.length;
     ownSum = vals.length ? (vals.length>1 ? vals.reduce((a,b)=>a+b,0)/vals.length : vals[0]) : 0;
   } else {
