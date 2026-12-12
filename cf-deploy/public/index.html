@@ -3200,8 +3200,8 @@ function ptStageCardHTML(stage, nodesByMc){
       if(cur && cur.own) parts.push(`<span class="current"><span class="live-dot"></span>IoT ${cur.achieved}/${cur.expected}</span>`);
       else if(cur) parts.push(`<span class="muted">No IoT</span> · <span class="current">Production ${cur.achieved}</span>`);
       else parts.push('<span class="muted">No IoT</span>');
-      if(prevStock) parts.push(`<span class="${prevStock.value>=0?'stock-pos':'stock-neg'}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="event.stopPropagation();ptShowStockDetail('${w.mc}','previous')">Prev ${prevStock.value>=0?'+':''}${Math.round(prevStock.value)}</span>`);
-      if(todayStock) parts.push(`<span class="${todayStock.value>=0?'stock-pos':'stock-neg'}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="event.stopPropagation();ptShowStockDetail('${w.mc}','today')">Today ${todayStock.value>=0?'+':''}${Math.round(todayStock.value)}</span>`);
+      if(prevStock){ const d = ptStockDisplay(prevStock, !!t, 'Stock'); parts.push(`<span class="${d.cls}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="event.stopPropagation();ptShowStockDetail('${w.mc}','previous')">Prev${d.isProd?' (production)':''} ${d.text}</span>`); }
+      if(todayStock){ const d = ptStockDisplay(todayStock, !!(cur && cur.own), 'Stock'); parts.push(`<span class="${d.cls}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="event.stopPropagation();ptShowStockDetail('${w.mc}','today')">Today${d.isProd?' (production)':''} ${d.text}</span>`); }
       ratioLine = parts.join(' · ');
       if(hasStageStockLine) ratioLine += `<div class="muted" style="font-size:9.5px;margin-top:1px;">See Stage Stock above</div>`;
     }
@@ -3220,14 +3220,26 @@ function ptStageCardHTML(stage, nodesByMc){
          <div class="sc-foot-stat"><span class="sc-foot-label">YTD Target</span><span class="sc-foot-value">${Math.round(stageTarget)}</span></div>
        </div>`
     : `<span>${nodes.length} WS (${totalSmv.toFixed(2)}m)</span>`;
-  const stageStockHTML = stageStockDet.value!=null
-    ? `<span class="${stageStockDet.value>=0?'stock-pos':'stock-neg'}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="event.stopPropagation();ptShowStageStockDetail(${stage.stageNo},'previous')">Prev ${stageStockDet.value>=0?'+':''}${Math.round(stageStockDet.value)}</span>`
+  // ownGroupsCount>0 — see ptShowStageStockDetail — is the "is this a genuine Stock figure"
+  // signal: a no-device stage member whose own resolution is itself a merge (Stage20/WS23) still
+  // counts as real; only a stage with NOTHING of its own anywhere (pure pool echo, e.g. Stage26)
+  // gets relabeled "Production" instead of "Stock" (ptStockIsPureProduction).
+  const stageStockDisp = stageStockDet.value!=null ? ptStockDisplay(stageStockDet, stageStockDet.ownGroupsCount>0, 'Stage Stock') : null;
+  const stageTodayStockDisp = stageTodayStockDet.value!=null ? ptStockDisplay(stageTodayStockDet, stageTodayStockDet.ownGroupsCount>0, 'Stage Stock') : null;
+  const stageStockHTML = stageStockDisp
+    ? `<span class="${stageStockDisp.cls}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="event.stopPropagation();ptShowStageStockDetail(${stage.stageNo},'previous')">Prev ${stageStockDisp.text}</span>`
     : '';
-  const stageTodayStockHTML = stageTodayStockDet.value!=null
-    ? `<span class="${stageTodayStockDet.value>=0?'stock-pos':'stock-neg'}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="event.stopPropagation();ptShowStageStockDetail(${stage.stageNo},'today')">Today ${stageTodayStockDet.value>=0?'+':''}${Math.round(stageTodayStockDet.value)}</span>`
+  const stageTodayStockHTML = stageTodayStockDisp
+    ? `<span class="${stageTodayStockDisp.cls}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="event.stopPropagation();ptShowStageStockDetail(${stage.stageNo},'today')">Today ${stageTodayStockDisp.text}</span>`
+    : '';
+  // Prev and Today can differ in whether they're a genuine Stock or a pure pass-through
+  // Production figure (e.g. real device readings in the production report but none in today's
+  // IoT file, or vice versa) — share one label only when both sides agree on it.
+  const stockLineLabel = (stageStockDisp && stageTodayStockDisp && stageStockDisp.label===stageTodayStockDisp.label)
+    ? `<span class="sc-stock-label">${stageStockDisp.label}:</span> `
     : '';
   const stockLine = (stageStockHTML || stageTodayStockHTML)
-    ? `<div class="sc-row3"><span class="sc-stock-label">Stage Stock:</span> ${stageStockHTML} ${stageTodayStockHTML}</div>`
+    ? `<div class="sc-row3">${stockLineLabel}${!stockLineLabel && stageStockDisp? `<span class="sc-stock-label">${stageStockDisp.label} </span>`:''}${stageStockHTML} ${!stockLineLabel && stageTodayStockDisp? `<span class="sc-stock-label">${stageTodayStockDisp.label} </span>`:''}${stageTodayStockHTML}</div>`
     : '';
   return `
   <div class="stage-wrap">
@@ -3809,7 +3821,7 @@ function ptComputeStockFromGetter(getProd, getDupKey, hasOwn){
     const groups = new Map(); // normalized opName -> {wsKeys:[], sum:0}
     inner.forEach((opName, predWs)=>{
       const norm = String(opName).trim().toLowerCase();
-      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:[], sum:0, dupKeys:new Set()});
+      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:[], sum:0, dupKeys:new Set(), noOwnVals:new Set()});
       const g = groups.get(norm);
       g.wsKeys.push(predWs);
       // Two WS that are a duplicate-letter-group pair (see parseCurrentProductionWorkbook) report
@@ -3817,7 +3829,17 @@ function ptComputeStockFromGetter(getProd, getDupKey, hasOwn){
       const dk = getDupKey ? getDupKey(predWs) : '';
       if(dk && g.dupKeys.has(dk)) return;
       if(dk) g.dupKeys.add(dk);
-      g.sum += getProd(predWs)||0;
+      const val = getProd(predWs)||0;
+      // A predecessor with NO device of its own (hasOwn=false) only relays whatever ITS OWN
+      // predecessor(s) made — if two such no-device WS in this group echo the IDENTICAL number
+      // (both just passing through the SAME upstream source, e.g. WS34+WS35 both echoing Stage27's
+      // output), that is one real quantity seen twice, not two separate quantities. Same spirit as
+      // the dupKey rule above, but for an un-tagged pass-through echo instead of a tagged letter-group.
+      if(hasOwn && !hasOwn(predWs)){
+        if(g.noOwnVals.has(val)) return;
+        g.noOwnVals.add(val);
+      }
+      g.sum += val;
     });
     const groupList = [...groups.values()];
     // A group that resolves to 0 AND has no WS of its own with a live/real reading is not a
@@ -4070,7 +4092,7 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
     if(inner) inner.forEach((opName, predWs)=>{
       if(inStageSet.has(predWs)) return;
       const norm = String(opName).trim().toLowerCase();
-      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:new Set(), sum:0, dupKeys:new Set()});
+      if(!groups.has(norm)) groups.set(norm, {opName: opName||'(unnamed)', wsKeys:new Set(), sum:0, dupKeys:new Set(), noOwnVals:new Set()});
       const g = groups.get(norm);
       if(!g.wsKeys.has(predWs)){
         g.wsKeys.add(predWs);
@@ -4079,7 +4101,15 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
         const dk = getDupKey ? getDupKey(predWs) : '';
         if(dk && g.dupKeys.has(dk)) return;
         if(dk) g.dupKeys.add(dk);
-        g.sum += getProd(predWs)||0;
+        const val = getProd(predWs)||0;
+        // Same no-device pass-through echo dedup as ptComputeStockFromGetter — two external
+        // predecessor WS with no device of their own, both only relaying the SAME upstream
+        // number, are one real quantity, not two (e.g. WS34+WS35 both echoing Stage27's output).
+        if(hasOwn && !hasOwn(predWs)){
+          if(g.noOwnVals.has(val)) return;
+          g.noOwnVals.add(val);
+        }
+        g.sum += val;
       }
     });
   });
@@ -4110,22 +4140,49 @@ function ptComputeStageStock(stage, nodesByMc){
 /* which: 'previous' (day-wise production report, PROD_TOTALS) or 'today' (hourly IoT file,
    CURRENT_PROD) — same breakdown UI, just a different production source and own-production
    label, so the two never get visually confused. */
+/* A Stock figure is only a genuine input-vs-output COMPARISON when this WS/stage's own
+   production is either a real measurement, or a genuine bottleneck-derived estimate (the
+   Stage20/WS23 merge case — own = the matched/bottleneck value, left exactly as-is, see the note
+   above ptComputeStageStockDetailFromGetter). When it's a PURE pool (single source) echoed with
+   NO device anywhere (e.g. WS31/Stage26: own=0 by design because there is nothing of its own to
+   measure), the whole "value" is nothing but the upstream production relayed straight through —
+   calling that "Stock" (implying a measured backlog/surplus) is misleading. It should read as
+   what it is: production passing through, not a Stock figure at all. */
+function ptStockIsPureProduction(det, ownIsLive){
+  return !!(det && det.mode==='pool' && ownIsLive===false);
+}
+/* Turns a Stock figure into the right label/CSS class/text for display — shared by the Stage
+   card, the per-WS mini card, the Prod chips block, and the breakdown popup, so the "Production,
+   not Stock" framing (see ptStockIsPureProduction above) looks and reads the same everywhere. */
+function ptStockDisplay(det, ownIsLive, labelBase){
+  const isProd = ptStockIsPureProduction(det, ownIsLive);
+  return {
+    isProd,
+    label: isProd ? labelBase.replace('Stock','Production') : labelBase,
+    cls: isProd ? 'current' : (det.value>=0 ? 'stock-pos' : 'stock-neg'),
+    text: isProd ? `${Math.round(det.value)}` : `${det.value>=0?'+':''}${Math.round(det.value)}`
+  };
+}
 /* Shared breakdown renderer — "where the work is coming from, and how much of it" — used by
    the WS popup, the Stage popup's floating detail, and embedded directly inside the Modify
    Stage panel (so the breakdown shows the moment a stage is opened, no extra click needed). */
 function ptStockBreakdownHTML(det, label, which, ownIsLive){
   if(det.value==null || !det.groups){
-    return {sub: 'No external predecessor.', body: ''};
+    return {sub: 'No external predecessor.', body: '', label};
   }
+  const isProd = ptStockIsPureProduction(det, ownIsLive);
+  const displayLabel = isProd ? label.replace('Stock','Production') : label;
   // A group flagged noData (see ptComputeStockFromGetter) resolved to 0 with no device of its
   // own anywhere in it — a Supermarket (start)/no-data side, not a real "produced nothing"
   // reading. It's excluded from the bottleneck/MIN and Excess math below; it's still listed in
   // the rows for transparency, just marked instead of being able to show as "← bottleneck".
   const knownGroups = det.groups.filter(g=>!g.noData);
   const excludedCount = det.groups.length - knownGroups.length;
-  const sub = (det.mode==='merge'
-    ? `${knownGroups.length} different-process predecessors — bottleneck (matched) logic applies`
-    : `Pooled predecessor${(knownGroups[0]&&knownGroups[0].wsKeys.length>1)?'s':''} — simple sum`)
+  const sub = (isProd
+    ? `Pure pass-through — no production data of its own anywhere here, so this is simply the incoming production relayed onward, not a measured Stock`
+    : (det.mode==='merge'
+      ? `${knownGroups.length} different-process predecessors — bottleneck (matched) logic applies`
+      : `Pooled predecessor${(knownGroups[0]&&knownGroups[0].wsKeys.length>1)?'s':''} — simple sum`))
     + (excludedCount? ` (${excludedCount} side${excludedCount>1?'s':''} excluded — no data at all, see below)` : '')
     + ` · source: ${which==='today'?'today\'s IoT/hourly production':'production report (previous)'}`;
   const ownVal = det.ownSum!=null ? det.ownSum : det.own;
@@ -4138,7 +4195,9 @@ function ptStockBreakdownHTML(det, label, which, ownIsLive){
     : "This WS/stage has no row in the previous-day production report";
   const noDeviceNote = (ownIsLive===false)
     ? `<div class="psd-note" style="margin:6px 0;padding:6px 8px;background:#fef3c7;border-left:3px solid #d97706;border-radius:4px;font-size:12px;">
-         <b>${noDataLabel}</b> ${noDataExplain}, so its own production (below) isn't measured — it's assumed to simply pass through whatever reached it.
+         <b>${noDataLabel}</b> ${noDataExplain}${isProd
+           ? `, and nothing else here has any data of its own either — so this is shown as <b>Production</b>, not Stock: it is simply the incoming number passed straight through, not a measured backlog.`
+           : `, so its own production (below) isn't measured — it's assumed to simply pass through whatever reached it.`}
        </div>`
     : (det.ownGroupsCount>1
       ? `<div class="psd-note" style="margin:6px 0;padding:6px 8px;background:#eff6ff;border-left:3px solid #2563eb;border-radius:4px;font-size:12px;">
@@ -4159,10 +4218,14 @@ function ptStockBreakdownHTML(det, label, which, ownIsLive){
        <div class="psd-row"><span class="psd-label">Own production${ownIsLive===false?noDataSuffix:''}</span><span class="psd-val">${Math.round(ownVal)}</span></div>`
     : '');
   let formula;
-  if(det.mode==='pool'){
+  if(det.mode==='pool' && isProd){
     const poolSum = knownGroups.length? knownGroups[0].sum : 0;
-    formula = `In plain words: ${label} = how much arrived here from the earlier step(s) − how much this step has produced so far. A positive number means work is piling up waiting to be done; negative means this step has outpaced what's arriving.\n\n`
-      + `Pool formula:\n${label} = incoming production (pooled) − own production${ownIsLive===false?(which==='today'?' (no device — assumed equal to incoming)':' (no data — assumed equal to incoming)'):''}\n      = ${Math.round(poolSum)} − ${Math.round(ownVal)}\n      = ${det.value>=0?'+':''}${Math.round(det.value)}`;
+    formula = `In plain words: this step has no production data of its own anywhere — nothing here was ever measured, so there is nothing to compare it against. The figure below is simply the production that arrived from the earlier step(s), passed straight through — it is a PRODUCTION figure, not a Stock/backlog figure.\n\n`
+      + `${displayLabel} = incoming production (pass-through — no own data to subtract)\n      = ${Math.round(poolSum)}`;
+  } else if(det.mode==='pool'){
+    const poolSum = knownGroups.length? knownGroups[0].sum : 0;
+    formula = `In plain words: ${displayLabel} = how much arrived here from the earlier step(s) − how much this step has produced so far. A positive number means work is piling up waiting to be done; negative means this step has outpaced what's arriving.\n\n`
+      + `Pool formula:\n${displayLabel} = incoming production (pooled) − own production\n      = ${Math.round(poolSum)} − ${Math.round(ownVal)}\n      = ${det.value>=0?'+':''}${Math.round(det.value)}`;
   } else {
     // Two separate sources of Stock, both counted — see the WS1/WS2/WS3 example in
     // ptComputeStockFromGetter: (1) matched sets this WS hasn't processed into its own output
@@ -4179,7 +4242,7 @@ function ptStockBreakdownHTML(det, label, which, ownIsLive){
       + `      = ${knownGroups.map(g=>`(${Math.round(g.sum)} − ${Math.round(det.matched)})`).join(' + ')} = ${Math.round(det.excess)}\n\n`
       + `Total ${label} = backlog + excess = ${Math.round(det.backlog)} + ${Math.round(det.excess)}\n      = ${det.value>=0?'+':''}${Math.round(det.value)}`;
   }
-  return {sub, body: noDeviceNote + rows + `<div class="psd-formula">${formula}</div>`};
+  return {sub, body: noDeviceNote + rows + `<div class="psd-formula">${formula}</div>`, label: displayLabel};
 }
 function ptShowStageStockDetail(stageNo, which){
   which = which || 'previous';
@@ -4188,13 +4251,13 @@ function ptShowStageStockDetail(stageNo, which){
   const nodesByMc = new Map((PT_NET.ordered||[]).map(n=>[String(n.mc), n]));
   const det = which==='today' ? ptComputeCurrentStageStockDetail(stage, nodesByMc) : ptComputeStageStockDetail(stage, nodesByMc);
   const label = which==='today' ? 'Today Stage Stock' : 'Previous Stage Stock';
-  // true only if EVERY WS in the stage has its own row/reading in this data source — if even
-  // one is pass-through, the stage's "own production" total is partly assumed, not fully measured.
-  const ownIsLive = which==='today'
-    ? stage.mcKeys.every(k=> !!((CURRENT_PROD.get(String(k))||{}).activeHours))
-    : stage.mcKeys.every(k=> PROD_TOTALS.has(String(k)));
-  document.getElementById('ptStockDetailTitle').textContent = `${label} calculation — Stage ${stageNo}`;
-  const {sub, body} = ptStockBreakdownHTML(det, label, which, ownIsLive);
+  // ownGroupsCount>0 means SOMETHING real (or genuinely merge-derived, e.g. the Stage20/WS23
+  // case) contributed to this stage's own production — not just "every WS has its own row",
+  // since a no-device WS whose own resolution is itself a merge (ptComputeStageStockDetailFromGetter)
+  // still counts as a real contribution, not a pass-through placeholder.
+  const ownIsLive = det.ownGroupsCount>0;
+  const {sub, body, label: displayLabel} = ptStockBreakdownHTML(det, label, which, ownIsLive);
+  document.getElementById('ptStockDetailTitle').textContent = `${displayLabel} calculation — Stage ${stageNo}`;
   document.getElementById('ptStockDetailSub').textContent = sub;
   document.getElementById('ptStockDetailBody').innerHTML = body;
   document.getElementById('ptStockDetail').style.display='block';
@@ -4246,17 +4309,15 @@ function ptProdChipsHTML(mc){
     html += `<div>Production/Target (${t.days} day${t.days>1?'s':''}): <b>${Math.round(t.prod)}/${Math.round(t.target)}</b></div>`;
   }
   if(prevStock){
-    const cls = prevStock.value>=0? 'stock-pos':'stock-neg';
-    const sign = prevStock.value>=0? '+':'';
-    html += `<div>Previous Stock (from WS ${prevStock.fromWs.join(', ')}): <span class="${cls}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="ptShowStockDetail('${mc}','previous')">${sign}${Math.round(prevStock.value)}</span></div>`;
+    const d = ptStockDisplay(prevStock, !!t, 'Previous Stock');
+    html += `<div>${d.label} (from WS ${prevStock.fromWs.join(', ')}): <span class="${d.cls}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="ptShowStockDetail('${mc}','previous')">${d.text}</span></div>`;
   }
   if(cur && cur.own) html += `<div>IoT: <span class="current"><span class="live-dot"></span>${cur.achieved}/${cur.expected}</span></div>`;
   else if(cur) html += `<div>IoT: <span class="muted">No IoT</span> · <span class="current">Production ${cur.achieved}</span></div>`;
   else html += `<div>IoT: <span class="muted">no data</span></div>`;
   if(todayStock){
-    const cls = todayStock.value>=0? 'stock-pos':'stock-neg';
-    const sign = todayStock.value>=0? '+':'';
-    html += `<div>Today Stock (from WS ${todayStock.fromWs.join(', ')}): <span class="${cls}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="ptShowStockDetail('${mc}','today')">${sign}${Math.round(todayStock.value)}</span></div>`;
+    const d = ptStockDisplay(todayStock, !!(cur && cur.own), 'Today Stock');
+    html += `<div>${d.label} (from WS ${todayStock.fromWs.join(', ')}): <span class="${d.cls}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="ptShowStockDetail('${mc}','today')">${d.text}</span></div>`;
   }
   return html;
 }
@@ -4270,8 +4331,8 @@ function ptShowStockDetail(mc, which){
   const stock = (which==='today' ? CURRENT_STOCK : PROD_STOCK).get(String(mc));
   const label = which==='today' ? 'Today Stock' : 'Previous Stock';
   const ownIsLive = which==='today' ? !!((CURRENT_PROD.get(String(mc))||{}).activeHours) : PROD_TOTALS.has(String(mc));
-  document.getElementById('ptStockDetailTitle').textContent = `${label} calculation — WS ${mc}`;
-  const {sub, body} = ptStockBreakdownHTML(stock||{value:null}, label, which, ownIsLive);
+  const {sub, body, label: displayLabel} = ptStockBreakdownHTML(stock||{value:null}, label, which, ownIsLive);
+  document.getElementById('ptStockDetailTitle').textContent = `${displayLabel} calculation — WS ${mc}`;
   document.getElementById('ptStockDetailSub').textContent = stock ? sub : 'No predecessor data available.';
   document.getElementById('ptStockDetailBody').innerHTML = body;
   document.getElementById('ptStockDetail').style.display='block';
