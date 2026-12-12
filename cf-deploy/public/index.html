@@ -4145,7 +4145,12 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
       }
     });
   });
-  if(!groups.size) return {value:null};
+  // No external predecessor at all (Supermarket/start-of-line stage) -> no Stock figure is possible
+  // (nothing upstream to compare against), but ownSum/ownGroupsCount were still genuinely computed
+  // above (e.g. a real, deduped IoT reading like WS1+WS3's shared 720) and other callers (the stage
+  // card's header "IoT ach/exp" line) rely on them even when there's no Stock value — losing them
+  // here made the header fall back to 0 for every Supermarket stage.
+  if(!groups.size) return {value:null, ownSum, ownGroupsCount};
   const groupList = [...groups.values()].map(g=>({opName:g.opName, wsKeys:[...g.wsKeys], sum:g.sum}));
   // Same "no real information at all" exclusion as ptComputeStockFromGetter — a Supermarket
   // (start)/no-device external group resolving to 0 is not a genuine competing bottleneck side.
