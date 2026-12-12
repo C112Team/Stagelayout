@@ -3165,7 +3165,11 @@ function ptStageCardHTML(stage, nodesByMc){
       // stage total doubles it.
       if(cur.dupKey && countedIotDupKeys.has(cur.dupKey)) return;
       if(cur.dupKey) countedIotDupKeys.add(cur.dupKey);
-      iotAch += cur.achieved; iotExp += cur.expected;
+      // No letter tag at all, but this WS runs the exact same operation as another WS in this
+      // same stage — same file quirk, no evidence tag to confirm it. Divide its share by the
+      // group size (see ptBuildIotSameOpDivisors) instead of adding the raw reading in full.
+      const n = (CURRENT_IOT_DIVISORS || ptBuildIotSameOpDivisors()).get(String(w.mc))||1;
+      iotAch += cur.achieved/n; iotExp += cur.expected/n;
     }
   });
   const stageStockDet = ptComputeStageStockDetail(stage, nodesByMc);
@@ -3859,10 +3863,44 @@ function ptMakeEffectiveProdGetter(hasOwn, ownVal, getDupKey){
 function ptMakeEffectivePrevProdGetter(prodTotals){
   return ptMakeEffectiveProdGetter(ws => prodTotals.has(String(ws)), ws => (prodTotals.get(String(ws))||{}).prod);
 }
+/* Some WS pairs/groups run the EXACT SAME operation at the SAME stage with no letter-group tag
+   in the live production file at all (the tag used by the dupKey rule above is simply absent —
+   not a different letter, none). In that situation the file still isn't reporting N independent
+   real outputs: it's one shared count for that station, so the group's combined "achieved" (and
+   "expected") must be divided by how many WS share it, not added up as if they were separate.
+   Unlike the dupKey case (identical numbers -> count once), the per-WS numbers here can differ
+   slightly, so "divide the sum by N" is the general form — it still reduces to the old "count
+   once" result when the numbers happen to be equal. Built once per refresh (ptRefreshProdDerived),
+   keyed by WS, value = how many WS it shares its group with (1 = no grouping, unaffected). */
+function ptBuildIotSameOpDivisors(){
+  const div = new Map();
+  if(!PT_STAGES || !PT_STAGES.length || !PT_ROWS) return div;
+  PT_STAGES.forEach(stage=>{
+    const bySig = new Map();
+    (stage.mcKeys||[]).forEach(mc=>{
+      const key = String(mc);
+      const cur = CURRENT_PROD.get(key);
+      if(!cur || !cur.activeHours) return; // no own IoT reading today — nothing to adjust
+      if(cur.dupKey) return;               // already handled by the letter-group dupKey rule
+      const sig = PT_ROWS.filter(r=>!r.isNotEntry && String(r.mc)===key)
+        .map(r=>cleanStr(r.operation).toLowerCase()).sort().join('|');
+      if(!sig) return;
+      if(!bySig.has(sig)) bySig.set(sig, []);
+      bySig.get(sig).push(key);
+    });
+    bySig.forEach(list=>{ if(list.length>1) list.forEach(mc=> div.set(mc, list.length)); });
+  });
+  return div;
+}
 function ptMakeEffectiveCurrentProdGetter(){
+  const div = CURRENT_IOT_DIVISORS || ptBuildIotSameOpDivisors();
   return ptMakeEffectiveProdGetter(
     ws => !!((CURRENT_PROD.get(String(ws))||{}).activeHours),
-    ws => (CURRENT_PROD.get(String(ws))||{}).achieved,
+    ws => {
+      const d = CURRENT_PROD.get(String(ws))||{};
+      const n = div.get(String(ws))||1;
+      return (d.achieved||0)/n;
+    },
     ws => (CURRENT_PROD.get(String(ws))||{}).dupKey||''
   );
 }
@@ -4027,9 +4065,11 @@ function ptCurrentRatio(mc){
 }
 let PROD_TOTALS = new Map(), PROD_STOCK = new Map(), CURRENT_STOCK = new Map();
 let CURRENT_EFFECTIVE_GETTER = null; // cached per refresh — avoids rebuilding predecessor info per WS
+let CURRENT_IOT_DIVISORS = null; // cached per refresh — see ptBuildIotSameOpDivisors (null, not an empty Map, so the "||" fallback below actually rebuilds it when stale)
 function ptRefreshProdDerived(){
   PROD_TOTALS = computeProdTotals();
   PROD_STOCK = ptComputeStock(PROD_TOTALS);           // "Previous Stock" — day-wise/cumulative production report
+  CURRENT_IOT_DIVISORS = ptBuildIotSameOpDivisors();
   CURRENT_EFFECTIVE_GETTER = ptMakeEffectiveCurrentProdGetter();
   CURRENT_STOCK = ptComputeCurrentStock();             // "Today Stock" — today's IoT/hourly achieved figure
   ptRenderProdFilesTable();
