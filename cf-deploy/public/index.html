@@ -3228,7 +3228,7 @@ function ptStageCardHTML(stage, nodesByMc){
       if(t) parts.push(`Prod/Tgt ${Math.round(t.prod)}/${Math.round(t.target)}`);
       if(cur && cur.own){
         parts.push(`<span class="current"><span class="live-dot"></span>IoT ${cur.achieved}/${cur.expected}</span>`);
-        if(cur.capExpected!=null) parts.push(`<span class="current" title="Achieved vs. OP Capacity × active hours">Cap ${cur.achieved}/${cur.capExpected}</span>`);
+        if(cur.capExpected!=null) parts.push(`<span class="current" title="OP Capacity × active hours">Cap ${cur.capExpected}</span>`);
       }
       else if(cur) parts.push(`<span class="muted">No IoT</span> · <span class="current">Production ${cur.achieved}</span>`);
       else parts.push('<span class="muted">No IoT</span>');
@@ -3287,7 +3287,7 @@ function ptStageCardHTML(stage, nodesByMc){
         </div>
         <div class="sc-row3b">
           <span>SMV ${totalSmv.toFixed(2)}m${stageDaysHTML}</span>
-          <span>${anyIot? `<span class="current"><span class="live-dot"></span>IoT ${Math.round(iotAch)}/${Math.round(iotExp)}</span>${anyCap? ` <span class="current" title="Achieved vs. OP Capacity × active hours">Cap ${Math.round(iotAch)}/${Math.round(capExp)}</span>` : ''}` : 'No IoT data'}</span>
+          <span>${anyIot? `<span class="current"><span class="live-dot"></span>IoT ${Math.round(iotAch)}/${Math.round(iotExp)}</span>${anyCap? ` <span class="current" title="OP Capacity × active hours">Cap ${Math.round(capExp)}</span>` : ''}` : 'No IoT data'}</span>
         </div>
         ${stockLine}
         <div class="sc-miniwrap">${minis}</div>
