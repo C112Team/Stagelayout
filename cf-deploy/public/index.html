@@ -167,6 +167,25 @@
   #ptStockDetailClose{border:none;background:#f1f5f9;color:#475569;width:24px;height:24px;border-radius:6px;
     cursor:pointer;font-size:13px;line-height:1;flex:0 0 auto;}
   #ptStockDetailClose:hover{background:#e2e8f0;}
+  #ptBnReport{display:none;position:fixed;top:50px;left:50%;transform:translateX(-50%);z-index:70;width:860px;max-width:calc(100vw - 40px);
+    max-height:calc(100vh - 80px);overflow:auto;background:#fff;border:1px solid #e2e8f0;
+    border-radius:12px;padding:18px 22px;box-shadow:0 16px 40px rgba(15,23,42,.28);}
+  #ptBnReport .wsDetailHead{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;}
+  #ptBnReport h4{margin:0 0 2px;color:#0f172a;}
+  #ptBnReport .sub{color:#64748b;font-size:12.5px;margin-bottom:10px;}
+  #ptBnReportClose{border:none;background:#f1f5f9;color:#475569;width:24px;height:24px;border-radius:6px;
+    cursor:pointer;font-size:13px;line-height:1;flex:0 0 auto;}
+  #ptBnReportClose:hover{background:#e2e8f0;}
+  #ptBnReportBody table{width:100%;border-collapse:collapse;font-size:12.5px;margin:8px 0 16px;}
+  #ptBnReportBody th{text-align:left;color:#64748b;font-size:11px;text-transform:uppercase;letter-spacing:.03em;
+    border-bottom:1px solid #e2e8f0;padding:4px 8px;}
+  #ptBnReportBody td{padding:4px 8px;border-bottom:1px solid #f1f5f9;}
+  #ptBnReportBody h5{margin:14px 0 4px;color:#0f172a;font-size:13.5px;}
+  .bn-tag{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:700;}
+  .bn-tag-own{background:#fee2e2;color:#b91c1c;}
+  .bn-tag-upstream{background:#dcfce7;color:#15803d;}
+  .bn-tag-rank1{background:#fde68a;color:#92400e;}
+  #ptBnReportBtn{margin-left:10px;}
   .psd-row{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid #f1f5f9;font-size:12.5px;}
   .psd-row .psd-label{color:#475569;}
   .psd-row .psd-val{font-weight:700;color:#0f172a;}
@@ -583,6 +602,7 @@
   <div class="tabs">
     <button class="tab-btn active" data-ptpage="net">Page 1 · WS Flow Network</button>
     <button class="tab-btn" data-ptpage="stage">Page 2 · Stage Diagram</button>
+    <button id="ptBnReportBtn" class="tab-btn" onclick="ptRenderBottleneckReport()" style="margin-left:auto;">🎯 Bottleneck Report</button>
   </div>
   <div id="legendNotePt">Uses the currently loaded Layout Paper data (upload it in the Layout Paper tab first) to look up Sequence/PreTask by matching Part + Process Description, and to tell which WS are changed or newly added on the line.</div>
 </header>
@@ -764,6 +784,16 @@
     </div>
   </div>
 </main>
+<div id="ptBnReport" style="display:none;">
+  <div class="wsDetailHead">
+    <div>
+      <h4>🎯 Bottleneck Report — আজকের চেইন-ইমপ্যাক্ট বিশ্লেষণ</h4>
+      <div class="sub">কোন WS আসলে চেইনের output আটকে রাখছে (fault + global ceiling + chronic backlog)</div>
+    </div>
+    <button id="ptBnReportClose" title="Close">✕</button>
+  </div>
+  <div id="ptBnReportBody"></div>
+</div>
 </div><!-- /#processTagSection -->
 
 <script>
@@ -4548,6 +4578,526 @@ function ptShowStockDetail(mc, which){
 document.getElementById('ptStockDetailClose').addEventListener('click', ()=>{
   document.getElementById('ptStockDetail').style.display='none';
 });
+
+/* =====================================================================================
+   BOTTLENECK REPORT — formulas (kept here, next to the code, so the two never drift apart)
+   =====================================================================================
+   A real layout is NOT one single chain — several parallel branches (CF, Hand Pkt, Bk Pkt,
+   Thi Pkt, WB, ...) run side by side and only compare against each other at the actual MERGE
+   points where they join. A flat "ascending WS-number" scan would wrongly treat two unrelated
+   branches as if one could "mask" the other just because their numbers are close — it must
+   instead follow the REAL predecessor/successor graph (ptBuildWsPredecessorInfo), branch by
+   branch, combining only at genuine merges.
+
+   1) Capacity utilization %  (own-IoT WS only)
+        utilPct = round( achieved / capExpected × 100 )
+
+   2) Available  (what this WS genuinely had on hand today, BEFORE its own achieved figure —
+      reconstructed from CURRENT_STOCK, which is already incoming − own; this part is already
+      per-node graph-correct, since CURRENT_STOCK is built from the real predecessor map):
+        pool mode   : available = stock.value + stock.own        (value = incoming − own  =>  incoming = value + own)
+        merge mode  : available = stock.matched + stock.excess   (= everything that arrived from every side, matched + unmatchable surplus)
+        no predecessor (Supermarket/start WS): available = achieved (nothing upstream to compare — never fault-classified)
+
+   3) Fault classification:
+        gap = available − achieved
+        gap  >  15 pcs  -> "নিজের ফল্ট"   (own fault / real bottleneck — had the material, still fell short)
+        gap <= 15 pcs  -> "upstream fault" (processed essentially everything that arrived — not the constraint; whatever is
+                                            upstream of it is)
+      (WS with no IoT device are never shown here at all — no own-production baseline exists to compare against,
+       so "pile-up" literally cannot be measured for them.)
+
+   4) Chain-impact ranking ("most impactful" — a proper multi-branch, graph-aware version of the
+      Toyota/line-balancing rule, NOT a flat number-order scan):
+        a. Build the real WS graph from ptBuildWsPredecessorInfo (every WS's actual predecessors,
+           grouped pool vs merge exactly like Stock/Available above).
+        b. Topologically walk the WHOLE graph and compute each WS's CLT ("chain-limited
+           throughput") — the most it could really have pushed onward today, given both what
+           arrived AND its own achieved ceiling:
+             pool  incoming = SUM of predecessor-group CLTs       (parallel capacity, same op — adds up)
+             merge incoming = MIN over predecessor-group CLTs     (needs one piece from EACH side)
+             CLT(node) = min(incoming, achieved(node))  if it has its own device, else just "incoming" (pass-through)
+        c. The network's real final output today = SUM of CLT over every sink WS (no successor —
+           end of a branch/line).
+        d. For every own-fault candidate WS, run a WHAT-IF: pretend that WS had unlimited output
+           (lift its own achieved to +infinity) and recompute the whole CLT walk. The actual
+           impact = how much the final output increases.
+           delta = 0   -> fixing this WS would NOT help today at all — something else on its own
+                          path to the end is already a tighter constraint (genuinely "masked",
+                          decided by the real graph, not by WS numbering).
+           delta > 0   -> this WS is a genuine, currently-binding constraint; the bigger the delta,
+                          the more impactful fixing it would be.
+        Rank 1 = largest delta; ties broken by smallest achieved.
+      This correctly handles any number of parallel chains: two bottlenecks on branches that never
+      merge are ranked independently (each can show delta > 0 at the same time), while two
+      bottlenecks that DO share a downstream merge are correctly compared only through that merge's
+      min-logic, never through raw WS-number proximity.
+
+   5) Chronic / historical backlog flag (separate from today's snapshot):
+        cumulative ratio = |PROD_STOCK.value| / PROD_TOTALS.prod   (cumulative Stock vs cumulative own production)
+        ratio > 15%  and |PROD_STOCK.value| > 50 pcs  -> "chronic" (a real, longstanding imbalance, not noise)
+        ratio > 50%                                   -> also flagged "সম্ভবত ডেটা এন্ট্রি ভুল" (implausibly large —
+                                                          more likely a data-entry/mapping error than a real physical
+                                                          buffer; still shown, just flagged, per your instruction not
+                                                          to silently drop it)
+
+   6) Confirmed merge-bottleneck flag: a WS is flagged if, at ANY downstream merge point, its own
+      group is literally the MIN/bottleneck side (g.sum === stock.matched) — i.e. it is provably the
+      side holding back that specific join, independent of the chain-impact what-if above.
+   ===================================================================================== */
+function ptFindMergeBottleneckWs(){
+  const set = new Set();
+  CURRENT_STOCK.forEach((stock)=>{
+    if(stock.mode==='merge' && stock.groups){
+      stock.groups.filter(g=>!g.noData).forEach(g=>{ if(g.sum===stock.matched) g.wsKeys.forEach(k=>set.add(String(k))); });
+    }
+  });
+  return set;
+}
+/* Real WS graph, built once per report: predMap (ownWs -> Map(predWs->opName)), every node key
+   that appears anywhere (as a WS itself, or as someone's predecessor), and each node's successor
+   count (0 successors = a sink/end-of-branch WS). */
+function ptBuildWsGraph(){
+  const predMap = ptBuildWsPredecessorInfo();
+  const allNodes = new Set((PT_NET && PT_NET.ordered || []).map(n=>String(n.mc)));
+  const succCount = new Map();
+  predMap.forEach((inner, ownWs)=>{
+    allNodes.add(ownWs);
+    inner.forEach((opName, predWs)=>{
+      allNodes.add(predWs);
+      succCount.set(predWs, (succCount.get(predWs)||0)+1);
+    });
+  });
+  return {predMap, allNodes, succCount};
+}
+/* Kahn's-algorithm topological order over the WS graph — predecessors always come before the
+   WS that depends on them, whichever branch they belong to. A leftover cycle (shouldn't happen
+   in a real layout) is appended as-is rather than throwing, so the report degrades gracefully. */
+function ptTopoOrderWs(graph){
+  const {predMap, allNodes} = graph;
+  const indeg = new Map();
+  allNodes.forEach(n=> indeg.set(n, predMap.has(n) ? predMap.get(n).size : 0));
+  const succ = new Map();
+  allNodes.forEach(n=> succ.set(n, []));
+  predMap.forEach((inner, ownWs)=> inner.forEach((opName, predWs)=> succ.get(predWs).push(ownWs)));
+  const queue = [...allNodes].filter(n=> indeg.get(n)===0);
+  const order = []; const seen = new Set();
+  while(queue.length){
+    const n = queue.shift();
+    if(seen.has(n)) continue;
+    seen.add(n); order.push(n);
+    succ.get(n).forEach(m=>{ indeg.set(m, indeg.get(m)-1); if(indeg.get(m)<=0 && !seen.has(m)) queue.push(m); });
+  }
+  allNodes.forEach(n=>{ if(!seen.has(n)){ order.push(n); seen.add(n); } }); // cycle fallback
+  return order;
+}
+/* The core "chain-limited throughput" walk (see formula #4b/c). achievedOverride optionally
+   replaces one or more WS' achieved figures (used for the what-if lift) — everything else is
+   read live from CURRENT_PROD. A predecessor GROUP that resolves to 0 with no device anywhere in
+   it, and no already-resolved-real CLT feeding it either, is a traveler/Supermarket raw-material
+   start (e.g. "Waist loop measure & cut" — built off-line from fresh material, never needs
+   upstream production) — it is "no information", not a measured zero, and is EXCLUDED from the
+   merge MIN exactly like ptResolvePooled already does for Stock/Available elsewhere. Confirmed
+   against the live line: without this exclusion, one such traveler (WS42) silently zeroed out
+   WS44's merge and therefore every stage downstream of it. Returns {clt, known (Map ws->was this
+   backed by real data), sinks, finalOutput: number (sum of CLT over every REAL/known sink —
+   a sink with no device and no predecessor info at all, e.g. a Finishing step whose PreTask link
+   is blank/broken in the uploaded Process Tag file, is excluded from the sum rather than counted
+   as a hard zero)}. */
+function ptComputeChainCLT(graph, order, achievedOverride){
+  const {predMap, allNodes, succCount} = graph;
+  const hasOwnFn = k => !!((CURRENT_PROD.get(k)||{}).activeHours);
+  const clt = new Map();
+  const known = new Map();
+  order.forEach(ws=>{
+    const cur = CURRENT_PROD.get(ws);
+    const hasOwn = hasOwnFn(ws);
+    const achieved = (achievedOverride && achievedOverride.has(ws)) ? achievedOverride.get(ws) : (hasOwn ? (cur.achieved||0) : null);
+    const inner = predMap.get(ws);
+    let incoming, incomingKnown;
+    if(!inner || !inner.size){
+      incoming = hasOwn ? Infinity : 0; // no predecessor: own-device WS is a genuine source; no-device+no-pred has nothing to pass on
+      incomingKnown = hasOwn;
+    } else {
+      const groups = new Map(); // normalized opName -> [predWs...]
+      inner.forEach((opName, predWs)=>{
+        const norm = String(opName).trim().toLowerCase();
+        if(!groups.has(norm)) groups.set(norm, []);
+        groups.get(norm).push(predWs);
+      });
+      const groupList = [...groups.values()].map(wsKeys=>{
+        const sum = wsKeys.reduce((s,k)=> s + (clt.get(k)||0), 0);
+        const noData = sum===0 && !wsKeys.some(k=>hasOwnFn(k)) && !wsKeys.some(k=>known.get(k));
+        return {sum, noData};
+      });
+      const knownGroups = groupList.filter(g=>!g.noData);
+      if(knownGroups.length===0){ incoming = hasOwn ? Infinity : 0; incomingKnown = hasOwn; }
+      else if(knownGroups.length===1){ incoming = knownGroups[0].sum; incomingKnown = true; }
+      else { incoming = Math.min(...knownGroups.map(g=>g.sum)); incomingKnown = true; } // pool: sum of the one group; merge: min across distinct known groups
+    }
+    clt.set(ws, hasOwn ? Math.min(incoming, achieved) : incoming);
+    known.set(ws, hasOwn || incomingKnown);
+  });
+  const sinks = [...allNodes].filter(n=> !succCount.get(n));
+  const finalOutput = sinks.reduce((s,n)=> s + (known.get(n) ? (clt.get(n)||0) : 0), 0);
+  return {clt, known, sinks, knownSinks: sinks.filter(n=>known.get(n)), unknownSinks: sinks.filter(n=>!known.get(n)), finalOutput};
+}
+function ptComputeChainImpactRanking(candidateWsKeys){
+  const graph = ptBuildWsGraph();
+  const order = ptTopoOrderWs(graph);
+  const base = ptComputeChainCLT(graph, order, null);
+  const results = candidateWsKeys.map(wsKey=>{
+    const lifted = ptComputeChainCLT(graph, order, new Map([[wsKey, Infinity]]));
+    return {wsKey, delta: Math.round(lifted.finalOutput - base.finalOutput)};
+  });
+  results.sort((a,b)=> b.delta - a.delta || 0);
+  return {baseFinalOutput: Math.round(base.finalOutput), results, unknownSinks: base.unknownSinks};
+}
+/* Iterative elimination — the actual Toyota workflow ("fix the CURRENT bottleneck, then find the
+   NEW one, repeat") rather than a single one-shot ranking: repeatedly finds whichever remaining
+   own-fault WS gives the biggest REAL final-output gain right now, "applies" that fix permanently,
+   then re-measures for the next one. Stops once nothing left actually moves the final output
+   (everything remaining is masked by a station still ahead of it on its own path). */
+function ptIterativeBottleneckSequence(candidateWsKeys){
+  const graph = ptBuildWsGraph();
+  const order = ptTopoOrderWs(graph);
+  const applied = new Map();
+  const remaining = new Set(candidateWsKeys);
+  const sequence = [];
+  let guard = 0;
+  while(remaining.size && guard++ < 40){
+    const baseline = ptComputeChainCLT(graph, order, applied).finalOutput;
+    let best = null;
+    remaining.forEach(ws=>{
+      const testOverride = new Map(applied); testOverride.set(ws, Infinity);
+      const out = ptComputeChainCLT(graph, order, testOverride).finalOutput;
+      const delta = Math.round(out - baseline);
+      if(delta>0 && (!best || delta>best.delta)) best = {ws, delta};
+    });
+    if(!best) break;
+    sequence.push({wsKey: best.ws, deltaAtThisStep: best.delta, cumulativeFinalOutput: Math.round(baseline + best.delta)});
+    applied.set(best.ws, Infinity);
+    remaining.delete(best.ws);
+  }
+  return sequence;
+}
+/* Stage/chain-wise view — the single network-wide winner (above) hides the fact that a real
+   layout is several sub-assembly CHAINS (CF, Hand Pkt, Bk Pkt, Thi Pkt, Waist Band, Assembly...)
+   each with their OWN exit point into the next chain. "Globally masked" does not mean "doesn't
+   matter" — a WS can still be the single most impactful thing INSIDE its own chain, for that
+   chain's own output, even if that output later gets absorbed by a tighter chain further on.
+   This groups own-fault WS by STAGE NUMBER (the real line-station grouping already assigned to
+   every WS in PT_STAGES — the calculation per WS already exists; this just re-groups it), finds
+   each stage's real EXIT node(s) — the WS whose output actually leaves that stage (feeds a WS in
+   a DIFFERENT stage, or has no successor at all) — and measures each candidate's impact AT THOSE
+   EXIT NODES specifically, reusing the exact same validated WS-level CLT graph/merge math (no new
+   pool/min model at the stage level — a Stage can bundle a true pool of the same op split across
+   machines, so collapsing a stage's own achieved to a single MIN/SUM node would be wrong; the
+   existing per-WS pool/merge handling already gets this right, we only change the GROUPING key
+   used to pick exit nodes from Part to Stage number). Returns top 2 per stage, ranked by delta. */
+function ptWsToStageNo(){
+  const m = new Map();
+  (PT_STAGES||[]).forEach(s=> (s.mcKeys||[]).forEach(k=> m.set(String(k), s.stageNo)));
+  return m;
+}
+function ptWsToPart(){
+  const m = new Map();
+  (PT_ROWS||[]).forEach(r=>{
+    if(r.isNotEntry || r.mc==null) return;
+    const k = String(r.mc);
+    if(!m.has(k)) m.set(k, r.part||'(unknown)');
+  });
+  return m;
+}
+function ptComputeChainWiseBottlenecks(ownFaultRows){
+  const graph = ptBuildWsGraph();
+  const order = ptTopoOrderWs(graph);
+  const wsToPart = ptWsToStageNo();
+  const succ = new Map();
+  graph.allNodes.forEach(n=>succ.set(n,[]));
+  graph.predMap.forEach((inner, ownWs)=> inner.forEach((op, predWs)=> succ.get(predWs).push(ownWs)));
+  const groups = new Map();
+  graph.allNodes.forEach(n=>{
+    const part = wsToPart.get(n);
+    if(part==null) return;
+    if(!groups.has(part)) groups.set(part, new Set());
+    groups.get(part).add(n);
+  });
+  const exitNodesByGroup = new Map();
+  groups.forEach((members, part)=>{
+    const exits = [...members].filter(n=> (succ.get(n)||[]).length===0 || (succ.get(n)||[]).some(s=>!members.has(s)));
+    exitNodesByGroup.set(part, exits);
+  });
+  const base = ptComputeChainCLT(graph, order, null);
+  const perChain = new Map();
+  ownFaultRows.forEach(r=>{
+    const part = wsToPart.get(r.wsKey);
+    if(part==null) return;
+    const exits = exitNodesByGroup.get(part) || [];
+    const lifted = ptComputeChainCLT(graph, order, new Map([[r.wsKey, Infinity]]));
+    const localDelta = exits.reduce((s,e)=> s + ((lifted.known.get(e)?lifted.clt.get(e):0) - (base.known.get(e)?base.clt.get(e):0)), 0);
+    if(!perChain.has(part)) perChain.set(part, []);
+    perChain.get(part).push({...r, localDelta: Math.round(localDelta)});
+  });
+  const result = [];
+  perChain.forEach((list, part)=>{
+    list.sort((a,b)=> b.localDelta - a.localDelta);
+    result.push({part, exitNodes: exitNodesByGroup.get(part)||[], top: list.slice(0,2)});
+  });
+  result.sort((a,b)=> a.part - b.part); // walk the line in Stage order, 1→N
+  return result;
+}
+/* "Which STAGE, in each sub-assembly CHAIN (Part category), is really hampering that chain's own
+   production?" — groups own-fault WS by Part (chain) as before, finds the chain's real exit
+   node(s), ranks candidates by impact at those exits (same validated WS-level CLT math), and
+   reports the Stage number of the #1 ranked WS per chain — one bottleneck-stage headline per
+   chain, not a flat WS list. */
+function ptComputeTopBottleneckStagePerChain(ownFaultRows){
+  const graph = ptBuildWsGraph();
+  const order = ptTopoOrderWs(graph);
+  const wsToPart = ptWsToPart();
+  const wsToStageNo = ptWsToStageNo();
+  const succ = new Map();
+  graph.allNodes.forEach(n=>succ.set(n,[]));
+  graph.predMap.forEach((inner, ownWs)=> inner.forEach((op, predWs)=> succ.get(predWs).push(ownWs)));
+  const groups = new Map();
+  graph.allNodes.forEach(n=>{
+    const part = wsToPart.get(n) || '(unknown)';
+    if(!groups.has(part)) groups.set(part, new Set());
+    groups.get(part).add(n);
+  });
+  const exitNodesByGroup = new Map();
+  groups.forEach((members, part)=>{
+    const exits = [...members].filter(n=> (succ.get(n)||[]).length===0 || (succ.get(n)||[]).some(s=>!members.has(s)));
+    exitNodesByGroup.set(part, exits);
+  });
+  const base = ptComputeChainCLT(graph, order, null);
+  const perChain = new Map();
+  ownFaultRows.forEach(r=>{
+    const part = wsToPart.get(r.wsKey) || '(unknown)';
+    const exits = exitNodesByGroup.get(part) || [];
+    const lifted = ptComputeChainCLT(graph, order, new Map([[r.wsKey, Infinity]]));
+    const localDelta = exits.reduce((s,e)=> s + ((lifted.known.get(e)?lifted.clt.get(e):0) - (base.known.get(e)?base.clt.get(e):0)), 0);
+    if(!perChain.has(part)) perChain.set(part, []);
+    perChain.get(part).push({...r, stageNo: wsToStageNo.get(r.wsKey), localDelta: Math.round(localDelta)});
+  });
+  const result = [];
+  perChain.forEach((list, part)=>{
+    list.sort((a,b)=> b.localDelta - a.localDelta);
+    result.push({chain: part, exitNodes: exitNodesByGroup.get(part)||[], top: list[0]});
+  });
+  result.sort((a,b)=> b.top.localDelta - a.top.localDelta);
+  return result;
+}
+/* Simple, direct Stage-level bottleneck declaration — no WS breakdown, no graph/what-if math.
+   Reuses the EXACT same IoT-achieved (summed across the stage's own-device WS, deduped by
+   dupKey) and OP-Capacity (averaged/deduped, not summed) figures already shown on the Stage
+   diagram card (ptStageCardHTML) — "Stage 6: IoT 300/496 · Cap 600" is the same number here.
+   gap = Cap − IoT achieved; a Stage is declared a bottleneck when that gap is meaningful (>15,
+   same threshold already used for per-WS own-fault classification elsewhere in this report). */
+function ptGetStageIotSummary(stageNo){
+  const nodesByMc = new Map((PT_NET.ordered||[]).map(n=>[String(n.mc), n]));
+  const stage = (PT_STAGES||[]).find(s=>s.stageNo===stageNo);
+  if(!stage) return null;
+  const nodes = stage.mcKeys.map(k=>nodesByMc.get(String(k))).filter(Boolean);
+  let iotExpRaw=0, anyIot=false, capExpRaw=0, anyCap=false;
+  const countedIotDupKeys = new Set();
+  nodes.forEach(w=>{
+    const cur = ptCurrentRatio(w.mc);
+    if(cur && cur.own){
+      anyIot=true;
+      if(cur.dupKey && countedIotDupKeys.has(cur.dupKey)) return;
+      if(cur.dupKey) countedIotDupKeys.add(cur.dupKey);
+      iotExpRaw += cur.expected;
+      if(cur.capExpected!=null){ anyCap=true; capExpRaw += cur.capExpected; }
+    }
+  });
+  const stageTodayStockDet = ptComputeCurrentStageStockDetail(stage, nodesByMc);
+  const iotAch = anyIot ? (stageTodayStockDet.ownSum!=null ? stageTodayStockDet.ownSum : 0) : 0;
+  const iotExp = anyIot ? (stageTodayStockDet.ownGroupsCount>1 ? iotExpRaw/stageTodayStockDet.ownGroupsCount : iotExpRaw) : 0;
+  const capExp = anyCap ? (stageTodayStockDet.ownGroupsCount>1 ? capExpRaw/stageTodayStockDet.ownGroupsCount : capExpRaw) : 0;
+  return {stageNo, anyIot, anyCap, iotAch: Math.round(iotAch), iotExp: Math.round(iotExp), capExp: Math.round(capExp)};
+}
+function ptComputeStageIotBottlenecks(){
+  const list = (PT_STAGES||[]).map(s=>ptGetStageIotSummary(s.stageNo)).filter(s=> s && s.anyIot && s.anyCap)
+    .map(s=> ({...s, gap: s.capExp - s.iotAch, utilPct: s.capExp? Math.round(s.iotAch/s.capExp*100) : null}));
+  list.forEach(s=> s.isBottleneck = s.gap>15);
+  list.sort((a,b)=> b.gap - a.gap);
+  return list;
+}
+function ptComputeBottleneckReport(){
+  if(!PT_NET || !PT_STAGES) return null;
+  const mcStage = ptMcStageMap();
+  const mergeBottleneckWs = ptFindMergeBottleneckWs();
+  const rows = [];
+  (PT_NET.ordered||[]).slice().sort((a,b)=> a.mc-b.mc).forEach(n=>{
+    const wsKey = String(n.mc);
+    const cur = ptCurrentRatio(wsKey);
+    if(!cur || !cur.own) return; // own-IoT WS only — no device = no baseline to judge "pile-up" against
+    const stock = CURRENT_STOCK.get(wsKey);
+    let available, fault;
+    if(!stock){
+      available = cur.achieved; fault = 'start'; // no external predecessor at all (Supermarket/start)
+    } else if(stock.mode==='pool'){
+      available = stock.value + stock.own;
+      fault = (available - cur.achieved) > 15 ? 'own' : 'upstream';
+    } else {
+      available = stock.matched + stock.excess;
+      fault = (available - cur.achieved) > 15 ? 'own' : 'upstream';
+    }
+    const gap = available - cur.achieved;
+    const utilPct = cur.capExpected ? Math.round(cur.achieved/cur.capExpected*100) : null;
+    // chronic/historical check — cumulative Previous data, independent of today's snapshot
+    const prevTot = PROD_TOTALS.get(wsKey);
+    const prevStock = PROD_STOCK.get(wsKey);
+    let chronic = false, implausible = false, chronicRatio = null;
+    if(prevTot && prevTot.prod && prevStock && prevStock.value!=null){
+      chronicRatio = Math.abs(prevStock.value) / prevTot.prod;
+      chronic = chronicRatio > 0.15 && Math.abs(prevStock.value) > 50;
+      implausible = chronicRatio > 0.5;
+    }
+    rows.push({
+      wsKey, stageNo: mcStage.get(wsKey) ? mcStage.get(wsKey).stageNo : null,
+      achieved: cur.achieved, capExpected: cur.capExpected, utilPct,
+      available: Math.round(available), gap: Math.round(gap), fault,
+      mergeBottleneck: mergeBottleneckWs.has(wsKey),
+      chronic, implausible, chronicRatio, prevStockVal: prevStock ? Math.round(prevStock.value) : null
+    });
+  });
+  // Graph-aware chain-impact ranking (formula #4) — replaces any flat WS-number scan entirely.
+  // Iterative elimination (fix the current #1, re-measure, find the next #1, repeat) gives the
+  // real PRIORITY ORDER — a one-shot ranking alone can show just a single WS with any delta>0
+  // when several own-fault stations sit in a "telescoping" cascade (each one's own achieved
+  // already below what the next one down even lets through), which is itself an important,
+  // genuine finding, not a bug — the sequence surfaces it instead of hiding it.
+  const ownFaultRows = rows.filter(r=> r.fault==='own');
+  const sequence = ptIterativeBottleneckSequence(ownFaultRows.map(r=>r.wsKey));
+  const deltaByWs = new Map(sequence.map((s,i)=>[s.wsKey, s.deltaAtThisStep]));
+  const rankByWs = new Map(sequence.map((s,i)=>[s.wsKey, i+1]));
+  rows.forEach(r=>{ if(deltaByWs.has(r.wsKey)) r.chainImpactDelta = deltaByWs.get(r.wsKey); });
+  const impactRanked = sequence.map(s=> ({...rows.find(x=>x.wsKey===s.wsKey), chainImpactDelta: s.deltaAtThisStep, cumulativeFinalOutput: s.cumulativeFinalOutput}));
+  const maskedOwnFault = ownFaultRows.filter(r=> !rankByWs.has(r.wsKey));
+  const chronicWatchlist = rows.filter(r=> (r.chronic || r.mergeBottleneck) && r.fault==='own' && !rankByWs.has(r.wsKey));
+  const graphCheck = ptComputeChainImpactRanking([]); // just to read baseFinalOutput/unknownSinks cheaply
+  const chainWise = ptComputeChainWiseBottlenecks(ownFaultRows);
+  const topStagePerChain = ptComputeTopBottleneckStagePerChain(ownFaultRows);
+  const stageIotBottlenecks = ptComputeStageIotBottlenecks();
+  return {rows, impactRanked, maskedOwnFault, chronicWatchlist, chainWise, topStagePerChain, stageIotBottlenecks, baseFinalOutput: graphCheck.baseFinalOutput, unknownSinks: graphCheck.unknownSinks};
+}
+function ptRenderBottleneckReport(){
+  const rep = ptComputeBottleneckReport();
+  const body = document.getElementById('ptBnReportBody');
+  if(!rep || !rep.rows.length){
+    body.innerHTML = `<p class="muted">আজকের IoT production ডেটা এখনো আপলোড করা হয়নি, অথবা কোনো WS-এ own device পাওয়া যায়নি।</p>`;
+    document.getElementById('ptBnReport').style.display='block';
+    return;
+  }
+  const faultTag = f => f==='own' ? `<span class="bn-tag bn-tag-own">নিজের ফল্ট</span>`
+    : f==='upstream' ? `<span class="bn-tag bn-tag-upstream">upstream fault</span>`
+    : `<span class="muted">start/no-pred</span>`;
+  const rankRows = rep.impactRanked.map((r,i)=>`<tr>
+      <td>${i===0?'<span class="bn-tag bn-tag-rank1">Rank 1</span>':'Rank '+(i+1)}</td>
+      <td>WS ${r.wsKey}${r.stageNo!=null?' (Stage '+r.stageNo+')':''}</td>
+      <td>${r.achieved}</td>
+      <td>${r.capExpected!=null? r.capExpected : '—'}</td>
+      <td>${r.utilPct!=null? r.utilPct+'%' : '—'}</td>
+      <td><b>+${r.chainImpactDelta}</b></td>
+      <td>${r.cumulativeFinalOutput}</td>
+    </tr>`).join('');
+  const maskedRows = rep.maskedOwnFault.map(r=>`<tr>
+      <td>WS ${r.wsKey}${r.stageNo!=null?' (Stage '+r.stageNo+')':''}</td>
+      <td>${r.achieved}</td>
+      <td>${r.gap>=0?'+':''}${r.gap}</td>
+      <td>${r.mergeBottleneck? '✔ merge-এ প্রমাণিত' : '—'}</td>
+      <td>${r.chronic? (r.prevStockVal>=0?'+':'')+r.prevStockVal+(r.implausible?' ⚠ সম্ভবত ডেটা এন্ট্রি ভুল':'') : '—'}</td>
+    </tr>`).join('');
+  const watchRows = rep.chronicWatchlist.map(r=>`<tr>
+      <td>WS ${r.wsKey}${r.stageNo!=null?' (Stage '+r.stageNo+')':''}</td>
+      <td>${r.achieved}</td>
+      <td>${r.utilPct!=null? r.utilPct+'%' : '—'}</td>
+      <td>${r.mergeBottleneck? '✔ merge-এ প্রমাণিত' : '—'}</td>
+      <td>${r.chronic? (r.prevStockVal>=0?'+':'')+r.prevStockVal+(r.implausible?' ⚠ সম্ভবত ডেটা এন্ট্রি ভুল':'') : '—'}</td>
+    </tr>`).join('');
+  const allRows = rep.rows.map(r=>`<tr>
+      <td>WS ${r.wsKey}</td>
+      <td>${r.stageNo!=null? r.stageNo : '—'}</td>
+      <td>${r.achieved}</td>
+      <td>${r.capExpected!=null? r.capExpected : '—'}</td>
+      <td>${r.utilPct!=null? r.utilPct+'%' : '—'}</td>
+      <td>${r.available}</td>
+      <td>${r.gap>=0?'+':''}${r.gap}</td>
+      <td>${faultTag(r.fault)}</td>
+      <td>${r.chainImpactDelta>0? '+'+r.chainImpactDelta : (r.chainImpactDelta===0?'0 (masked)':'—')}</td>
+    </tr>`).join('');
+  const unknownSinkNote = (rep.unknownSinks && rep.unknownSinks.length)
+    ? `<p class="muted" style="font-size:12px;">⚠ WS ${rep.unknownSinks.join(', ')} — এই শেষ ধাপ(গুলো)-এর কোনো device-ও নেই, PreTask link-ও (Process Tag ফাইলে) পাওয়া যায়নি, তাই এগুলো এই হিসাবের বাইরে — এখানে দেখানো final output শুধু যেখানে ট্রেস করা গেছে (${rep.baseFinalOutput}) তার হিসাব, পুরো লাইনের শেষ পর্যন্ত নয়।</p>`
+    : '';
+  const chainWiseBlocks = (rep.chainWise||[]).map(c=>`
+    <div class="ptm-sb-block" style="margin-bottom:8px;">
+      <div class="ptm-sb-title">Stage ${c.part} (exit: WS ${c.exitNodes.join(', ')||'—'})</div>
+      ${c.top.length ? `<table><thead><tr><th>WS</th><th>Stage</th><th>Achieved</th><th>নিজের Gap</th><th>এই chain-এ impact</th></tr></thead>
+        <tbody>${c.top.map((t,i)=>`<tr>
+          <td>${i===0?'<span class="bn-tag bn-tag-rank1">①</span>':'②'} WS ${t.wsKey}</td>
+          <td>${t.stageNo!=null?t.stageNo:'—'}</td>
+          <td>${t.achieved}</td>
+          <td>+${t.gap}</td>
+          <td><b>${t.localDelta>0?'+'+t.localDelta:(t.localDelta===0?'0 (এই chain-এও masked)':'—')}</b></td>
+        </tr>`).join('')}</tbody></table>`
+      : `<p class="muted" style="font-size:12px;">এই chain-এ কোনো own-fault WS পাওয়া যায়নি।</p>`}
+    </div>`).join('');
+  const topStageRows = (rep.topStagePerChain||[]).map(c=>`
+    <tr>
+      <td><b>${c.chain}</b></td>
+      <td>Stage ${c.top.stageNo!=null?c.top.stageNo:'—'}</td>
+      <td>WS ${c.top.wsKey}</td>
+      <td>${c.top.achieved}</td>
+      <td>+${c.top.gap}</td>
+      <td><b>${c.top.localDelta>0?'+'+c.top.localDelta:'0 (masked)'}</b></td>
+    </tr>`).join('');
+  const stageIotRows = (rep.stageIotBottlenecks||[]).slice(0,8).map(s=>`
+    <tr>
+      <td><b>Stage ${s.stageNo}</b></td>
+      <td>IoT ${s.iotAch}/${s.iotExp}</td>
+      <td>${s.capExp}</td>
+      <td>${s.utilPct!=null?s.utilPct+'%':'—'}</td>
+      <td>+${s.gap}</td>
+      <td>${s.isBottleneck? '<span class="bn-tag bn-tag-own">বটলনেক</span>' : '<span class="muted">ঠিক আছে</span>'}</td>
+    </tr>`).join('');
+  body.innerHTML = `
+    <h5>📍 Stage-wise bottleneck (Top 8, Gap অনুযায়ী) — সরাসরি Stage-এর নিজের IoT vs Cap থেকে (কোনো WS breakdown ছাড়া)</h5>
+    <table><thead><tr><th>Stage</th><th>IoT (achieved/target)</th><th>Cap</th><th>Util%</th><th>Gap</th><th>Status</th></tr></thead>
+    <tbody>${stageIotRows || '<tr><td colspan="6" class="muted">কোনো Stage-এ IoT+Cap ডেটা পাওয়া যায়নি।</td></tr>'}</tbody></table>
+
+    <h5>🎯 প্রতিটা chain-এর Top impactful bottleneck Stage — যার কারণে সেই chain-এর production hamper হচ্ছে</h5>
+    <table><thead><tr><th>Chain</th><th>Bottleneck Stage</th><th>WS</th><th>Achieved</th><th>নিজের Gap</th><th>Chain-এ impact</th></tr></thead>
+    <tbody>${topStageRows || '<tr><td colspan="6" class="muted">কোনো chain-এ own-fault পাওয়া যায়নি।</td></tr>'}</tbody></table>
+
+    <h5>🏆 Priority sequence — একটার পর একটা ঠিক করার ক্রম (iterative, Toyota-style — ঠিক করলে ফাইনাল output কত বাড়বে, তারপর পরেরটা কোনটা তা আবার মেপে)</h5>
+    <p style="font-size:12.5px;color:#64748b;margin:2px 0 6px;">আজকের ট্রেসযোগ্য ফাইনাল output: <b>${rep.baseFinalOutput}</b></p>
+    <table><thead><tr><th>Rank</th><th>WS</th><th>Achieved</th><th>Cap</th><th>Util%</th><th>Output বাড়বে</th><th>এই fix-এর পর cumulative output</th></tr></thead>
+    <tbody>${rankRows || '<tr><td colspan="7" class="muted">কোনো WS ঠিক করলে আজকের final output বাড়বে না — সব own-fault WS আগেই অন্য কিছু দিয়ে masked।</td></tr>'}</tbody></table>
+    ${unknownSinkNote}
+
+    <h5>🔗 Stage-wise impact — প্রতিটা Stage-এর নিজের ১-২টা আসল impactful WS (সেই Stage-এর exit পয়েন্টে, global ranking-এ masked হলেও; Stage ক্রমানুসারে ১→শেষ)</h5>
+    ${chainWiseBlocks || '<p class="muted">কোনো Stage-এ own-fault WS পাওয়া যায়নি।</p>'}
+
+    <h5>🚫 Masked own-fault WS (নিজে কম করছে, কিন্তু নিজ chain-এর অন্য কোনো WS আগেই বেশি কড়াকড়ি সীমাবদ্ধ করছে — একাই ঠিক করলে আজ output বাড়বে না)</h5>
+    <table><thead><tr><th>WS</th><th>Achieved</th><th>নিজের Gap</th><th>Merge-bottleneck?</th><th>Cumulative Previous Stock</th></tr></thead>
+    <tbody>${maskedRows || '<tr><td colspan="5" class="muted">কিছু পাওয়া যায়নি।</td></tr>'}</tbody></table>
+
+    <h5>⏳ Chronic / Confirmed-merge watchlist (আজ ফাইনাল output না বাড়ালেও দীর্ঘদিনের সত্যিকারের সমস্যা)</h5>
+    <table><thead><tr><th>WS</th><th>Achieved</th><th>Util%</th><th>Merge-bottleneck?</th><th>Cumulative Previous Stock</th></tr></thead>
+    <tbody>${watchRows || '<tr><td colspan="5" class="muted">কিছু পাওয়া যায়নি।</td></tr>'}</tbody></table>
+
+    <h5>📋 সব own-IoT WS — পূর্ণ তালিকা</h5>
+    <table><thead><tr><th>WS</th><th>Stage</th><th>Achieved</th><th>Cap</th><th>Util%</th><th>Available</th><th>Gap</th><th>Fault</th><th>Chain impact (delta)</th></tr></thead>
+    <tbody>${allRows}</tbody></table>`;
+  document.getElementById('ptBnReport').style.display='block';
+}
+document.getElementById('ptBnReportClose').addEventListener('click', ()=>{
+  document.getElementById('ptBnReport').style.display='none';
+});
+
 function ptRenderProdFilesTable(){
   const body = document.getElementById('prodFilesBody');
   if(!body) return;
