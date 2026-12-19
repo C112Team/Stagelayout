@@ -3149,7 +3149,16 @@ function ptStageCardHTML(stage, nodesByMc){
   const allItems = nodes.flatMap(w=>w.items);
   const tagColor = allItems.length? colorForPart(dominantPart(allItems)) : '#94a3b8';
   const hasProd = nodes.some(w=> PROD_TOTALS.has(String(w.mc)));
+  // How many of the uploaded Production Report day-files (PROD_FILES.length = total days
+  // uploaded) actually have data for THIS stage. A stage is only as complete as its LEAST
+  // complete WS — e.g. WS30 has 3/5, WS31 has 5/5 -> the stage shows 3/5, since that one WS is
+  // genuinely missing 2 days' worth of real production regardless of what its stage-mate has.
+  // A WS with no row in PROD_TOTALS at all (never appeared in any day-file) counts as 0 days.
+  const totalDaysUploaded = (typeof PROD_FILES!=='undefined' && PROD_FILES) ? PROD_FILES.length : 0;
+  const stageDaysMin = (totalDaysUploaded>0 && nodes.length) ? Math.min(...nodes.map(w=> (PROD_TOTALS.get(String(w.mc))||{days:0}).days||0)) : null;
+  const stageDaysHTML = stageDaysMin!=null ? ` · <span class="muted" style="cursor:pointer;text-decoration:underline dotted;" title="Least-complete WS in this stage: how many of the uploaded day-files it has data in">Data ${stageDaysMin}/${totalDaysUploaded} days</span>` : '';
   let stageTarget=0, stageProd=0, iotExpRaw=0, iotCount=0, anyIot=false;
+  let capExpRaw=0, anyCap=false; // OP Capacity-based expected (Operator Wise IOT report only) — same dedup/average rule as Target
   const countedIotDupKeys = new Set();
   nodes.forEach(w=>{
     const t = PROD_TOTALS.get(String(w.mc));
@@ -3167,6 +3176,7 @@ function ptStageCardHTML(stage, nodesByMc){
       if(cur.dupKey) countedIotDupKeys.add(cur.dupKey);
       iotExpRaw += cur.expected;
       iotCount++;
+      if(cur.capExpected!=null){ anyCap=true; capExpRaw += cur.capExpected; }
     }
   });
   const stageStockDet = ptComputeStageStockDetail(stage, nodesByMc);
@@ -3180,6 +3190,11 @@ function ptStageCardHTML(stage, nodesByMc){
   // across — see ptComputeStageStockDetailFromGetter's getSig branch).
   const iotAch = anyIot ? (stageTodayStockDet.ownSum!=null ? stageTodayStockDet.ownSum : 0) : 0;
   const iotExp = anyIot ? (stageTodayStockDet.ownGroupsCount>1 ? iotExpRaw/stageTodayStockDet.ownGroupsCount : iotExpRaw) : 0;
+  // Capacity's "achieved" side is the SAME iotAch (one real production figure, summed across the
+  // stage) — only its expected/rate side differs (OP Capacity instead of Target Pcs), averaged
+  // across contributing WS exactly like iotExp (a station's rated speed is shared, not additive —
+  // WS1 + WS3 both capacity 180 -> stage shows 180, never 360).
+  const capExp = anyCap ? (stageTodayStockDet.ownGroupsCount>1 ? capExpRaw/stageTodayStockDet.ownGroupsCount : capExpRaw) : 0;
   const sharedPredWs = ptStageSharedPredWs(stage, nodesByMc);
   // A stage is a pure "Supermarket" start point when EVERY WS in it has no external predecessor
   // at all — same signal Page 1 uses per-WS, just rolled up to the whole stage.
@@ -3211,7 +3226,10 @@ function ptStageCardHTML(stage, nodesByMc){
     else {
       const parts = [];
       if(t) parts.push(`Prod/Tgt ${Math.round(t.prod)}/${Math.round(t.target)}`);
-      if(cur && cur.own) parts.push(`<span class="current"><span class="live-dot"></span>IoT ${cur.achieved}/${cur.expected}</span>`);
+      if(cur && cur.own){
+        parts.push(`<span class="current"><span class="live-dot"></span>IoT ${cur.achieved}/${cur.expected}</span>`);
+        if(cur.capExpected!=null) parts.push(`<span class="current" title="Achieved vs. OP Capacity × active hours">Cap ${cur.achieved}/${cur.capExpected}</span>`);
+      }
       else if(cur) parts.push(`<span class="muted">No IoT</span> · <span class="current">Production ${cur.achieved}</span>`);
       else parts.push('<span class="muted">No IoT</span>');
       if(prevStock){ const d = ptStockDisplay(prevStock, !!t, 'Stock'); parts.push(`<span class="${d.cls}" style="cursor:pointer;text-decoration:underline dotted;" title="Click to see calculation details" onclick="event.stopPropagation();ptShowStockDetail('${w.mc}','previous')">Prev${d.isProd?' (production)':''} ${d.text}</span>`); }
@@ -3268,8 +3286,8 @@ function ptStageCardHTML(stage, nodesByMc){
           ${badges}
         </div>
         <div class="sc-row3b">
-          <span>SMV ${totalSmv.toFixed(2)}m</span>
-          <span>${anyIot? `<span class="current"><span class="live-dot"></span>IoT ${Math.round(iotAch)}/${Math.round(iotExp)}</span>` : 'No IoT data'}</span>
+          <span>SMV ${totalSmv.toFixed(2)}m${stageDaysHTML}</span>
+          <span>${anyIot? `<span class="current"><span class="live-dot"></span>IoT ${Math.round(iotAch)}/${Math.round(iotExp)}</span>${anyCap? ` <span class="current" title="Achieved vs. OP Capacity × active hours">Cap ${Math.round(iotAch)}/${Math.round(capExp)}</span>` : ''}` : 'No IoT data'}</span>
         </div>
         ${stockLine}
         <div class="sc-miniwrap">${minis}</div>
@@ -3593,7 +3611,7 @@ function ptMoveMcToStage(mcKey, targetStageNoStr){
    as-is. A WS with no predecessor (line start / Supermarket) has no stock figure. ============ */
 let PROD_FILES = []; // [{id, name, rows:[{mc,style,target,prod}], styles:[...], selectedStyle}]
 let PROD_FILE_SEQ = 0;
-let CURRENT_PROD = new Map(); // mc -> {achieved, expected, activeHours}
+let CURRENT_PROD = new Map(); // mc -> {achieved, expected, activeHours, dupKey, capRate, capExpected}
 let CURRENT_PROD_FILE_NAME = ''; // display name of the uploaded current-production file (save/restore only — cosmetic)
 
 function parseProductionReportWorkbook(wb){
@@ -3721,6 +3739,110 @@ function parseCurrentProductionWorkbook(wb){
     e.dupKey = dupKey;
   });
   return out;
+}
+/* "Operator Wise IOT Production Summary Report" — the new live-production file format (replaces
+   parseCurrentProductionWorkbook above, going forward). Structural differences from the old file:
+     - Row0 is a "Line Information" banner row whose only other populated cells are the START
+       column of each date-block (as an Excel serial date number) — used here only to tell which
+       date-block is the most recent (compare serials, pick the max; column ORDER is not trusted).
+     - Row1 is the real sub-header: Line, OP Name, Part, Target Pcs, OP Capacity, then each
+       date-block's hour columns (1,2,3,...), and — the most-recent block only, in this sample —
+       trailing AVG/Vari% columns which are ignored (hour columns are detected as the numeric-
+       labelled run right after the block's start column).
+     - "Target Pcs" is now ONE shared value for the whole line (rowspan-merged -> forward-filled,
+       same blank-fill technique as the old file's Target Pcs).
+     - "OP Capacity" is a NEW per-operator field (not merged/shared) — every operator's own rated
+       station speed.
+     - Every row is a genuinely distinct real operator (no letter-group echo/duplicate-row
+       scenario like the old file) — so there is no dupKey/dedup concept needed here; dupKey is
+       always left '' (harmless — every downstream dupKey check is a no-op when it's falsy).
+   Returns the same Map shape as parseCurrentProductionWorkbook, extended with capRate (the raw
+   OP Capacity rate) and capExpected (capRate × globalActiveHours) alongside the existing
+   achieved/expected(target-based)/activeHours/dupKey fields. */
+function parseOpWiseIotReportWorkbook(wb){
+  const sheetName = wb.SheetNames[0];
+  const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], {header:1, defval:''});
+  if(rows.length<3) throw new Error('Operator Wise IOT report looks empty.');
+  const row0 = rows[0], row1 = rows[1].map(h=>String(h).trim());
+  const opNameCol = row1.findIndex(h=>h.toLowerCase()==='op name');
+  const targetCol = row1.findIndex(h=>h.toLowerCase()==='target pcs');
+  const capCol = row1.findIndex(h=>h.toLowerCase()==='op capacity');
+  if(opNameCol<0 || targetCol<0) throw new Error('Could not find "OP Name" / "Target Pcs" columns.');
+  // Find every date-block's start column: any column from targetCol+1 onward whose row0 cell is a
+  // populated number (the Excel serial date) — not assumed to be in any particular order.
+  const blockStarts = [];
+  for(let c=targetCol+1;c<row0.length;c++){
+    const v = row0[c];
+    if(v!=='' && v!=null && !isNaN(Number(v)) && Number(v)>1000) blockStarts.push({col:c, serial:Number(v)});
+  }
+  if(!blockStarts.length) throw new Error('Could not find any date block in this report.');
+  // "Actually most recent" = highest serial date number, independent of column order.
+  const latest = blockStarts.reduce((a,b)=> b.serial>a.serial ? b : a);
+  const nextBlockCol = blockStarts.filter(b=>b.col>latest.col).map(b=>b.col).sort((a,b)=>a-b)[0];
+  const blockEnd = nextBlockCol!=null ? nextBlockCol : row1.length;
+  const hourCols = [];
+  for(let c=latest.col;c<blockEnd;c++){
+    if(typeof row1[c]==='number' ? true : /^\d+$/.test(String(rows[1][c]).trim())) hourCols.push(c);
+    else break; // first non-numeric column (AVG / Vari % / end of block) stops the hour-column run
+  }
+  if(!hourCols.length) throw new Error('Could not find the hourly production columns in the latest date block.');
+  // "Target Pcs" is a single rowspan-merged value for the WHOLE file — forward-fill blanks from
+  // the last row that actually had one (same technique as the old file's per-line Target Pcs).
+  let lastTarget = '';
+  for(let r=2;r<rows.length;r++){
+    const row = rows[r];
+    if(!row) continue;
+    if(row[targetCol]!==''&&row[targetCol]!=null && String(row[targetCol]).trim()!=='') lastTarget = row[targetCol];
+    else row[targetCol] = lastTarget;
+  }
+  const mcRe = /\((\d+)\)\s*$/;
+  const dataRows = []; // {mc, target, cap, hourVals}
+  for(let r=2;r<rows.length;r++){
+    const row = rows[r];
+    if(!row || !row.length) continue;
+    const opName = String(row[opNameCol]||'').trim();
+    const m = opName.match(mcRe);
+    if(!m) continue;
+    const mc = m[1];
+    const target = Number(row[targetCol])||0;
+    const cap = capCol>=0 ? (Number(row[capCol])||0) : 0;
+    const hourVals = hourCols.map(c=> String(row[c]).trim()==='' ? '' : Number(row[c])||0);
+    dataRows.push({mc, target, cap, hourVals});
+  }
+  // Same "shift in progress" fix as the old parser: the active-hours cutoff is shift-wide (the
+  // highest hour column with ANY nonzero value across every operator), not per-row.
+  let globalActiveHours = 0;
+  hourCols.forEach((c,idx)=>{
+    const anyNonzero = dataRows.some(r=> (r.hourVals[idx]||0) !== 0);
+    if(anyNonzero) globalActiveHours = idx+1;
+  });
+  const out = new Map();
+  dataRows.forEach(({mc, target, cap, hourVals})=>{
+    let achieved = 0;
+    for(let i=0;i<globalActiveHours;i++) achieved += (hourVals[i]||0);
+    // Every row here is its own real operator — no dupKey/letter-group echo to collapse, unlike
+    // the old file (an mc appearing twice in this file, if it ever happens, is a genuine repeat
+    // entry for that WS and is summed in, same as the old parser's behaviour for a non-duplicate row).
+    if(!out.has(mc)) out.set(mc, {achieved:0, expected:0, activeHours:0, dupKey:'', capRate:0, capExpected:0});
+    const e = out.get(mc);
+    e.achieved += achieved;
+    e.activeHours = globalActiveHours;
+    e.expected += target*globalActiveHours;
+    e.capRate = cap; // a rate, not additive — last-seen value wins (rows are expected to be unique per WS)
+    e.capExpected += cap*globalActiveHours;
+  });
+  return out;
+}
+/* Auto-detects which of the two "Current Production" file formats was uploaded and dispatches to
+   the matching parser — the new "Operator Wise IOT Production Summary Report" (row0's first cell
+   reads "Line Information") or the old per-operator-row file (row0 IS the real header row). Lets
+   the same upload button/handler accept either format. */
+function parseCurrentProductionAuto(wb){
+  const sheetName = wb.SheetNames[0];
+  const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], {header:1, defval:''});
+  const firstCell = rows.length ? String(rows[0][0]||'').trim().toLowerCase() : '';
+  if(firstCell==='line information') return parseOpWiseIotReportWorkbook(wb);
+  return parseCurrentProductionWorkbook(wb);
 }
 function computeProdTotals(){
   const out = new Map();
@@ -4033,16 +4155,17 @@ function ptMcOpSignature(mc){
     .map(r=>cleanStr(r.operation).toLowerCase()).sort().join('|');
 }
 function ptMakeEffectiveCurrentProdGetter(){
-  const div = CURRENT_IOT_DIVISORS || ptBuildIotSameOpDivisors();
+  // ptBuildIotSameOpDivisors existed to correct for the OLD current-production file's "two WS, no
+  // letter tag, same op, one shared sensor echoed onto both rows" scenario. The "Operator Wise IOT
+  // Production Summary Report" format has no such scenario — every row is one real, distinct
+  // operator's own number, even when two WS happen to share an identical operation name — so that
+  // divide-by-N correction no longer applies and is intentionally NOT used here (n is always 1).
+  // ptBuildIotSameOpDivisors/CURRENT_IOT_DIVISORS are left in place but dormant/unused.
   return ptMakeEffectiveProdGetter(
     ws => !!((CURRENT_PROD.get(String(ws))||{}).activeHours),
-    ws => {
-      const d = CURRENT_PROD.get(String(ws))||{};
-      const n = div.get(String(ws))||1;
-      return (d.achieved||0)/n;
-    },
+    ws => (CURRENT_PROD.get(String(ws))||{}).achieved||0,
     ws => (CURRENT_PROD.get(String(ws))||{}).dupKey||'',
-    true
+    false
   );
 }
 /* "Previous Stock" — day-wise/cumulative production-report "prod" figure. A WS with no row in
@@ -4055,7 +4178,7 @@ function ptComputeStock(prodTotals){
    file's "achieved" figure instead of the day-wise production report's cumulative "prod". */
 function ptComputeCurrentStock(){
   const eff = CURRENT_EFFECTIVE_GETTER || ptMakeEffectiveCurrentProdGetter();
-  return ptComputeStockFromGetter(eff, ws => (CURRENT_PROD.get(ws)||{}).dupKey||'', ws => !!((CURRENT_PROD.get(String(ws))||{}).activeHours), true);
+  return ptComputeStockFromGetter(eff, ws => (CURRENT_PROD.get(ws)||{}).dupKey||'', ws => !!((CURRENT_PROD.get(String(ws))||{}).activeHours), false);
 }
 /* Stage-level combined Stock: one figure per stage, single-WS stages included — a single-WS
    stage is just the n=1 case of the same "group by operation, pool vs merge" math (so it reads
@@ -4113,18 +4236,19 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
     // WS is only echoing ONE outside source verbatim, not a separate quantity; merge (2+ known
     // groups) means this WS itself sits at a real bottleneck, so its own resolved value IS new
     // information (and must match what getProd(wsKey) already gives the per-WS Stock popup).
-    const res = ptResolvePooled(inner, getProd, getDupKey, hasOwn, mcStage, !!getSig);
+    const res = ptResolvePooled(inner, getProd, getDupKey, hasOwn, mcStage, false);
     if(res.mode!=='merge') return null; // pool (or nothing real) -> echo, not a separate quantity
     const predSig = res.groups.filter(g=>!g.noData).map(g=>g.wsKeys.slice().sort().join(',')).sort().join('|');
     return {value: getProd(wsKey)||0, predSig}; // merge -> wsKey's own bottleneck-resolved production is real
   }
   const mergeEchoSeen = new Set(); // predSig values already counted via wsOwnMergeValue, stage-wide
   if(getSig){
-    // Today/live-IoT path: EVERY contributing WS in this stage is one reading of the stage's own
-    // single true output — same op or different op makes no difference here. Add up every WS'
-    // own number, then divide by however many WS contributed — one uniform rule, no special-case
-    // "same op -> just sum, don't divide" exception. (getSig/op-signature is no longer used to
-    // group/collapse same-op WS before dividing — every contributing WS counts as its own reading.)
+    // Today/live-IoT path: as of the "Operator Wise IOT Production Summary Report" format, every
+    // row is one genuinely distinct real operator's own output — there is no shared-sensor/echo
+    // scenario anymore, so a stage's own production is simply the PLAIN SUM of every contributing
+    // WS, exactly like the Previous/production-report path below (no more special-case averaging).
+    // ownGroupsCount still counts how many WS contributed (used elsewhere as the rate-averaging
+    // divisor for Target/Capacity expected figures, and as the "is this real" signal).
     const vals = [];
     nodes.forEach(w=>{
       const wsKey = String(w.mc);
@@ -4144,7 +4268,7 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
       vals.push(val);
     });
     ownGroupsCount = vals.length;
-    ownSum = vals.length ? (vals.length>1 ? vals.reduce((a,b)=>a+b,0)/vals.length : vals[0]) : 0;
+    ownSum = vals.reduce((a,b)=>a+b,0);
   } else {
     // Legacy path (Previous/production-report — no getSig). Only WS with a REAL row of their own
     // in this data source, or a no-device WS whose own effective production is a genuine MERGE
@@ -4200,7 +4324,7 @@ function ptComputeStageStockDetailFromGetter(stage, nodesByMc, getProd, getDupKe
   // card's header "IoT ach/exp" line) rely on them even when there's no Stock value — losing them
   // here made the header fall back to 0 for every Supermarket stage.
   if(!externalPredInfo.size) return {value:null, ownSum, ownGroupsCount};
-  const res = ptResolvePooled(externalPredInfo, getProd, getDupKey, hasOwn, mcStage, !!getSig);
+  const res = ptResolvePooled(externalPredInfo, getProd, getDupKey, hasOwn, mcStage, false);
   if(res.mode==='pool') return {value: res.value - ownSum, mode:'pool', ownSum, ownGroupsCount, groups:res.groups};
   const backlog = res.matched - ownSum;
   const value = backlog + res.excess;
@@ -4279,17 +4403,11 @@ function ptStockBreakdownHTML(det, label, which, ownIsLive){
            ? `, and nothing else here has any data of its own either — so this is shown as <b>Production</b>, not Stock: it is simply the incoming number passed straight through, not a measured backlog.`
            : `, so its own production (below) isn't measured — it's assumed to simply pass through whatever reached it.`}
        </div>`
-    // The "averaged across N distinct-op groups" rule only applies to Today's own-production
-    // figure (ptComputeCurrentStageStockDetail's getSig branch) — the Previous/production-report
-    // path always plainly SUMS its WS' own production (ptComputeStageStockDetail has no getSig),
-    // so ownGroupsCount there just means "this many real contributors", not "averaged across
-    // this many groups"; showing the averaging note for Previous would misdescribe a sum as an
-    // average.
-    : (which==='today' && det.ownGroupsCount>1
-      ? `<div class="psd-note" style="margin:6px 0;padding:6px 8px;background:#eff6ff;border-left:3px solid #2563eb;border-radius:4px;font-size:12px;">
-           This stage has ${det.ownGroupsCount} workstations each reporting their own production for a different step — they're readings of the same stage's one true output, so their total (${Math.round(ownVal*det.ownGroupsCount)}) is averaged across ${det.ownGroupsCount} = <b>${Math.round(ownVal)}</b>, not summed.
-         </div>`
-      : '');
+    // Both Today and Previous now plainly SUM every contributing WS' own production — the
+    // Operator-Wise IOT report has no shared-sensor/echo scenario, so there is no "averaged
+    // across groups" case left to call out here; ownGroupsCount is just "this many real
+    // contributors" for both paths.
+    : '';
   const noDataSuffix = which==='today' ? ' (no device — assumed)' : ' (no data — assumed)';
   const rows = det.groups.map(g=>{
     const isBottleneck = det.mode==='merge' && !g.noData && g.sum===det.matched;
@@ -4354,12 +4472,12 @@ function ptShowStageStockDetail(stageNo, which){
 }
 function ptCurrentRatio(mc){
   const d = CURRENT_PROD.get(String(mc));
-  if(d && d.activeHours) return {achieved: Math.round(d.achieved), expected: Math.round(d.expected), dupKey: d.dupKey||'', own:true};
+  if(d && d.activeHours) return {achieved: Math.round(d.achieved), expected: Math.round(d.expected), capExpected: (d.capRate? Math.round(d.capExpected) : null), dupKey: d.dupKey||'', own:true};
   // No live reading of its own — still "No IoT" (no device), but show the production that
   // passed through from its predecessor(s) instead of letting it silently disappear.
   const getEff = CURRENT_EFFECTIVE_GETTER || ptMakeEffectiveCurrentProdGetter();
   const eff = getEff(mc);
-  if(eff>0) return {achieved: Math.round(eff), expected: null, dupKey: '', own:false};
+  if(eff>0) return {achieved: Math.round(eff), expected: null, capExpected: null, dupKey: '', own:false};
   return null;
 }
 let PROD_TOTALS = new Map(), PROD_STOCK = new Map(), CURRENT_STOCK = new Map();
@@ -4508,7 +4626,7 @@ document.getElementById('prodCurrentFileInput').addEventListener('change', ev=>{
     try{
       if(ptDetectFramesetExport(e.target.result)) throw ptFramesetExportError();
       const wb = XLSX.read(new Uint8Array(e.target.result), {type:'array'});
-      CURRENT_PROD = parseCurrentProductionWorkbook(wb);
+      CURRENT_PROD = parseCurrentProductionAuto(wb);
       CURRENT_PROD_FILE_NAME = file.name;
       document.getElementById('prodCurrentFileName').textContent = file.name;
       document.getElementById('prodCurrentFileName').classList.remove('muted');
