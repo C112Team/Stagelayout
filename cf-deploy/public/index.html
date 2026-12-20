@@ -5075,6 +5075,91 @@ function ptComputeStageWaterfallByChain(){
   });
   return result;
 }
+/* REAL CHAIN waterfall — walks the TRUE Stage-to-Stage graph (from the actual WS predecessor
+   links lifted to Stage level), not Part-label grouping and not Stage-number order. A Stage with
+   2+ real predecessor Stages is a genuine MERGE (its weak side is flagged). "Input" to a Stage is
+   the real pool-combined achieved(iotAch) that its predecessor Stage(s) actually produced — at a
+   merge this is the MIN across branches (noData branches, i.e. no device anywhere upstream on that
+   branch, are excluded, never treated as a hard 0). A Stage with no own device just passes its
+   Input straight through unchanged (pass-through). "Achieved" is this Stage's own real recorded
+   iotAch (pool-WS already summed by ptGetStageIotSummary — never an individual WS vs a flat
+   target). Gap = Input − Achieved; gap>15 = this Stage itself is a real, verified bottleneck.
+   A negative gap (Achieved > Input) is normal (buffer stock), but when Achieved exceeds Input by
+   more than 30% it's flagged as a caution rather than asserted as fact — the same pool/fan-out
+   double-count shape seen before (e.g. Stage 29) can inflate a pool-combined Achieved number. */
+function ptComputeRealChainWaterfall(){
+  const graph = ptBuildWsGraph();
+  const wsToStage = new Map();
+  (PT_STAGES||[]).forEach(st=> (st.mcKeys||[]).forEach(ws=> wsToStage.set(String(ws), st.stageNo)));
+  const stagePred = new Map(); // stageNo -> Set(predStageNo)
+  graph.predMap.forEach((preds, ws)=>{
+    const myStage = wsToStage.get(String(ws));
+    if(myStage==null) return;
+    preds.forEach((op, predWs)=>{
+      const predStage = wsToStage.get(String(predWs));
+      if(predStage==null || predStage===myStage) return;
+      if(!stagePred.has(myStage)) stagePred.set(myStage, new Set());
+      stagePred.get(myStage).add(predStage);
+    });
+  });
+  const stageInfo = new Map((PT_STAGES||[]).map(st=> [st.stageNo, ptGetStageIotSummary(st.stageNo)]));
+  // topo order of stages
+  const allStages = (PT_STAGES||[]).map(s=>s.stageNo);
+  const indeg = new Map(allStages.map(s=>[s, (stagePred.get(s)||new Set()).size]));
+  const stageSucc = new Map();
+  stagePred.forEach((preds, s)=> preds.forEach(p=>{ if(!stageSucc.has(p)) stageSucc.set(p, []); stageSucc.get(p).push(s); }));
+  const queue = allStages.filter(s=> (indeg.get(s)||0)===0);
+  const order = [];
+  const indegLeft = new Map(indeg);
+  while(queue.length){
+    const s = queue.shift();
+    order.push(s);
+    (stageSucc.get(s)||[]).forEach(nx=>{ indegLeft.set(nx, indegLeft.get(nx)-1); if(indegLeft.get(nx)===0) queue.push(nx); });
+  }
+  allStages.forEach(s=>{ if(!order.includes(s)) order.push(s); }); // safety: any cycle leftovers appended
+  const outFlow = new Map(); // stageNo -> real pcs this stage actually passes downstream
+  const hasData = new Map(); // stageNo -> whether outFlow is meaningful
+  const steps = [];
+  order.forEach(stageNo=>{
+    const info = stageInfo.get(stageNo);
+    const hasOwn = !!(info && info.anyIot);
+    const predSet = stagePred.get(stageNo);
+    const predList = predSet ? [...predSet].sort((a,b)=>a-b) : [];
+    let input = null, inputKnown = false;
+    const predDetail = predList.map(p=> ({stageNo:p, val: hasData.get(p) ? outFlow.get(p) : null}));
+    const validPreds = predDetail.filter(p=> p.val!=null);
+    if(predList.length){
+      if(validPreds.length) { input = Math.min(...validPreds.map(p=>p.val)); inputKnown = true; }
+    }
+    const achieved = hasOwn ? info.iotAch : null;
+    let out, outKnown;
+    if(hasOwn){ out = achieved; outKnown = true; }
+    else if(inputKnown){ out = input; outKnown = true; }
+    else { out = null; outKnown = false; }
+    outFlow.set(stageNo, out); hasData.set(stageNo, outKnown);
+    const type = predList.length===0 ? 'start' : (predList.length>1 ? 'merge' : 'normal');
+    let gap = null, status = null, weakSide = null;
+    if(hasOwn && inputKnown){
+      gap = Math.round(input - achieved);
+      if(gap>15) status = 'bottleneck';
+      else if(achieved > input*1.3) status = 'caution';
+      else status = 'ok';
+    } else if(type==='start'){
+      status = hasOwn ? 'start' : 'start-nodata';
+    } else if(!hasOwn){
+      status = 'passthrough';
+    } else {
+      status = 'unknown';
+    }
+    if(type==='merge' && validPreds.length>1){
+      const weakest = validPreds.reduce((a,b)=> a.val<=b.val? a : b);
+      weakSide = weakest.stageNo;
+    }
+    steps.push({stageNo, type, predStages: predList, input: input!=null?Math.round(input):null,
+      achieved, gap, status, weakSide, hasOwn});
+  });
+  return steps;
+}
 function ptComputeBottleneckReport(){
   if(!PT_NET || !PT_STAGES) return null;
   const mcStage = ptMcStageMap();
@@ -5134,7 +5219,8 @@ function ptComputeBottleneckReport(){
   const stageIotBottlenecks = ptComputeStageIotBottlenecks();
   const chainWaterfall = ptComputeChainWaterfall(rows);
   const stageWaterfall = ptComputeStageWaterfallByChain();
-  return {rows, impactRanked, maskedOwnFault, chronicWatchlist, chainWise, topStagePerChain, stageIotBottlenecks, chainWaterfall, stageWaterfall, baseFinalOutput: graphCheck.baseFinalOutput, unknownSinks: graphCheck.unknownSinks};
+  const realChainWaterfall = ptComputeRealChainWaterfall();
+  return {rows, impactRanked, maskedOwnFault, chronicWatchlist, chainWise, topStagePerChain, stageIotBottlenecks, chainWaterfall, stageWaterfall, realChainWaterfall, baseFinalOutput: graphCheck.baseFinalOutput, unknownSinks: graphCheck.unknownSinks};
 }
 function ptRenderBottleneckReport(){
   const rep = ptComputeBottleneckReport();
@@ -5219,27 +5305,34 @@ function ptRenderBottleneckReport(){
     const row = (PT_ROWS||[]).find(x=> String(x.mc)===String(wsKey));
     return row ? row.operation : '';
   }
-  const stageWaterfallBlocks = (rep.stageWaterfall||[]).map(c=>`
-    <div class="ptm-sb-block" style="margin-bottom:10px;">
-      <div class="ptm-sb-title">${c.chain}</div>
-      <table><thead><tr><th>Stage</th><th>Input (উপরের Stage থেকে)</th><th>Output (এই Stage থেকে)</th><th>Gap</th><th>অবস্থা</th></tr></thead>
-      <tbody>${c.steps.map(s=>{
-        const statusTxt = s.type==='start' ? '— শুরুর Stage (কোনো upstream নাই)'
-          : (s.isProblem ? (s.escalated? '🔴🔴 আরও খারাপ — আগের যেকোনো Stage-এর চেয়ে কম output' : '🔴 এই Stage নিজে input-এর তুলনায় কম output দিচ্ছে')
-          : '✅ ঠিক আছে (যা পেয়েছে প্রায় তাই পাঠাচ্ছে)');
-        return `<tr>
-          <td><b>Stage ${s.stageNo}</b></td>
-          <td>${s.input!=null? s.input : '—'}</td>
-          <td><b>${s.output}</b></td>
-          <td>${s.type==='start'? '—' : (s.gap>=0?'+':'')+s.gap}</td>
-          <td>${statusTxt}</td>
-        </tr>`;
-      }).join('')}</tbody></table>
-    </div>`).join('');
+  const realChainStatusTxt = (s)=>{
+    if(s.status==='start') return `🔵 শুরুর Stage — নিজের achieved ${s.achieved}`;
+    if(s.status==='start-nodata') return `— শুরুর Stage, কোনো device নাই`;
+    if(s.status==='passthrough') return `— pass-through (নিজের device নাই, যা পেয়েছে তাই পাঠাচ্ছে)`;
+    if(s.status==='bottleneck') return `🔴 বটলনেক — Input-এর তুলনায় ${s.gap} কম Achieved`;
+    if(s.status==='caution') return `⚠️ Achieved, Input-এর চেয়ে অনেক বেশি — verify করা দরকার (pool/fan-out double-count হতে পারে)`;
+    if(s.status==='ok') return `✅ ঠিক আছে`;
+    return '—';
+  };
+  const realChainRows = (rep.realChainWaterfall||[]).map(s=>{
+    const typeTag = s.type==='merge' ? `<span class="bn-tag" style="background:#ede9fe;color:#5b21b6;">MERGE ← ${s.predStages.join(', ')}${s.weakSide!=null?' (দুর্বল পাশ: Stage '+s.weakSide+')':''}</span>`
+      : s.type==='start' ? `<span class="bn-tag" style="background:#dbeafe;color:#1e40af;">START</span>`
+      : `<span class="muted">← Stage ${s.predStages[0]!=null?s.predStages[0]:'—'}</span>`;
+    const rowCls = s.status==='bottleneck' ? 'style="background:#fff1f2;"' : s.status==='caution' ? 'style="background:#fef9c3;"' : s.status==='ok' ? 'style="background:#f0fdf4;"' : '';
+    return `<tr ${rowCls}>
+      <td><b>Stage ${s.stageNo}</b></td>
+      <td>${typeTag}</td>
+      <td>${s.input!=null? s.input : '—'}</td>
+      <td>${s.achieved!=null? s.achieved : '—'}</td>
+      <td>${s.gap!=null? (s.gap>=0?'+':'')+s.gap : '—'}</td>
+      <td>${realChainStatusTxt(s)}</td>
+    </tr>`;
+  }).join('');
   body.innerHTML = `
-    <h5>🌊 Stage Waterfall — প্রতিটা chain-এ Stage ধরে ধরে (WS নয়), উপর থেকে নিচে, Input vs Output</h5>
-    <p style="font-size:12.5px;color:#64748b;margin:2px 0 6px;">Input = এই Stage প্রকৃতপক্ষে আগের Stage(গুলো) থেকে যা পাচ্ছে। Output = এই Stage প্রকৃতপক্ষে পরের দিকে যা পাঠাচ্ছে। Gap = Input − Output (ধনাত্মক মানে এই Stage নিজে কিছু হারাচ্ছে)। 🔴🔴 মানে এই Stage-এর output chain-এর আগের যেকোনো সমস্যাযুক্ত Stage-এর চেয়েও কম — একটা নতুন, আরও খারাপ নিচু বিন্দু। (একটা পরিচিত সীমাবদ্ধতা: যখন এক Stage একাধিক pool-জোড়া পরবর্তী Stage-কে একসাথে সাপ্লাই দেয়, তখন কখনো Output সামান্য Input-এর চেয়ে বেশি দেখাতে পারে — এটা হিসাবের একটা known artifact, বটলনেক র‍্যাংকিং-এ এটা প্রভাব ফেলে না কারণ শুধু Gap>15 কেই সমস্যা ধরা হয়।)</p>
-    ${stageWaterfallBlocks || '<p class="muted">কোনো chain-এ Stage পাওয়া যায়নি।</p>'}
+    <h5>🌊 Real Chain Waterfall — আসল Stage-to-Stage গ্রাফ অনুযায়ী (Part লেবেল বা Stage নম্বর অনুযায়ী নয়)</h5>
+    <p style="font-size:12.5px;color:#64748b;margin:2px 0 6px;">Input = এই Stage প্রকৃতপক্ষে তার আসল predecessor Stage(গুলো) থেকে যা পেয়েছে (pool-combined achieved; merge হলে দুই branch-এর MIN)। Achieved = এই Stage নিজে প্রকৃতপক্ষে যা করেছে (pool-WS একসাথে যোগ করা, কোনো একক WS কখনো full target-এর বিপরীতে দেখানো হয়নি)। Gap = Input − Achieved; Gap&gt;15 মানে এই Stage নিজেই আসল সমস্যা। MERGE Stage-এ যে branch কম দিচ্ছে সেটাই দুর্বল পাশ। ⚠️ ক্যশন মানে Achieved, Input-এর চেয়ে অনেক বেশি (pool/fan-out double-count হতে পারে) — এটা একটা নিশ্চিত finding নয়, verify করা দরকার।</p>
+    <table><thead><tr><th>Stage</th><th>Predecessor</th><th>Input</th><th>Achieved</th><th>Gap</th><th>অবস্থা</th></tr></thead>
+    <tbody>${realChainRows || '<tr><td colspan="6" class="muted">কোনো Stage পাওয়া যায়নি।</td></tr>'}</tbody></table>
 
     <h5>📍 Stage-wise bottleneck (Top 8, Gap অনুযায়ী) — সরাসরি Stage-এর নিজের IoT vs Cap থেকে (কোনো WS breakdown ছাড়া)</h5>
     <table><thead><tr><th>Stage</th><th>IoT (achieved/target)</th><th>Cap</th><th>Util%</th><th>Gap</th><th>Status</th></tr></thead>
