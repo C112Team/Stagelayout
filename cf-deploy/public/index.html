@@ -4925,6 +4925,156 @@ function ptComputeStageIotBottlenecks(){
   list.sort((a,b)=> b.gap - a.gap);
   return list;
 }
+/* Stage-by-stage "waterfall" per chain (Part category) — the clearest way to show WHERE and
+   WHY a chain's output drops. Walks each chain's own-IoT WS in real topological (PreTask) order,
+   carrying "available" forward exactly as ptComputeBottleneckReport already computes it (pool/
+   merge-aware, not a naive linear guess) and comparing it against that WS's own achieved. Two
+   own-fault WS can both show a gap, but the one that fails to even pass through what's ALREADY
+   been reduced upstream (i.e. its own achieved is lower than an EARLIER own-fault WS's achieved,
+   despite having less available to work with) is flagged as the worse/escalated problem — size
+   of gap alone can understate this (see Stage 10 vs Stage 7 example). */
+function ptComputeChainWaterfall(rows){
+  const graph = ptBuildWsGraph();
+  const order = ptTopoOrderWs(graph);
+  const wsToPart = ptWsToPart();
+  const rowByWs = new Map(rows.map(r=>[r.wsKey, r]));
+  const byChain = new Map();
+  order.forEach(ws=>{
+    const r = rowByWs.get(ws);
+    if(!r) return; // not an own-IoT WS
+    const part = wsToPart.get(ws) || '(unknown)';
+    if(!byChain.has(part)) byChain.set(part, []);
+    byChain.get(part).push(r);
+  });
+  const result = [];
+  byChain.forEach((list, chain)=>{
+    let worstOwnAchieved = null; // lowest achieved seen so far among this chain's own-fault WS
+    const steps = list.map(r=>{
+      const isOwn = r.fault==='own';
+      let escalated = false;
+      if(isOwn){
+        if(worstOwnAchieved!=null && r.achieved < worstOwnAchieved) escalated = true;
+        if(worstOwnAchieved==null || r.achieved < worstOwnAchieved) worstOwnAchieved = r.achieved;
+      }
+      return {...r, escalated};
+    });
+    result.push({chain, steps});
+  });
+  return result;
+}
+/* STAGE-LEVEL input/output (not WS-level) — per explicit correction: think only in terms of what
+   a Stage as a whole receives (Input) vs what it actually passes on (Output), never break a Stage
+   back down into its individual WS. Input = sum of "incoming" (pre-achieved-clamp) at the Stage's
+   entry nodes (members whose predecessor, if any, lives in a DIFFERENT Stage, or who have no
+   predecessor at all) — entries sharing the exact same external-predecessor signature are counted
+   ONCE (prevents double counting when one upstream Stage fans out to several same-Stage pool
+   members). Output = sum of CLT (post-achieved-clamp) at the Stage's exit nodes (members whose
+   successor, if any, lives in a DIFFERENT Stage, or who have no successor at all). A Stage with NO
+   external predecessor anywhere inside it is a genuine chain start — Input is not applicable there
+   (not a false 0), so no gap is shown for it. Known caveat (flagged to the user, not fixed): when
+   one upstream Stage fans out to multiple pool-twin members of the NEXT Stage, each twin's
+   incoming independently shows the full upstream supply, so Input can slightly overcount in that
+   specific shape (visible as Output > Input, i.e. a negative gap) — harmless for bottleneck ranking
+   since only gap>15 (Input shortfall) is treated as a real Stage problem. */
+function ptComputeStageInputOutput(){
+  const graph = ptBuildWsGraph();
+  const order = ptTopoOrderWs(graph);
+  const hasOwnFn = k => !!((CURRENT_PROD.get(k)||{}).activeHours);
+  const clt = new Map(), known = new Map(), incomingMap = new Map();
+  order.forEach(ws=>{
+    const cur = CURRENT_PROD.get(ws);
+    const hasOwn = hasOwnFn(ws);
+    const achieved = hasOwn ? (cur.achieved||0) : null;
+    const inner = graph.predMap.get(ws);
+    let incoming, incomingKnown;
+    if(!inner || !inner.size){ incoming = hasOwn ? Infinity : 0; incomingKnown = hasOwn; }
+    else {
+      const groups = new Map();
+      inner.forEach((opName, predWs)=>{ const norm = String(opName).trim().toLowerCase(); if(!groups.has(norm)) groups.set(norm, []); groups.get(norm).push(predWs); });
+      const groupList = [...groups.values()].map(wsKeys=>{ const sum = wsKeys.reduce((s,k)=> s+(clt.get(k)||0),0); const noData = sum===0 && !wsKeys.some(k=>hasOwnFn(k)) && !wsKeys.some(k=>known.get(k)); return {sum, noData}; });
+      const knownGroups = groupList.filter(g=>!g.noData);
+      if(knownGroups.length===0){ incoming = hasOwn?Infinity:0; incomingKnown=hasOwn; }
+      else if(knownGroups.length===1){ incoming = knownGroups[0].sum; incomingKnown=true; }
+      else { incoming = Math.min(...knownGroups.map(g=>g.sum)); incomingKnown=true; }
+    }
+    clt.set(ws, hasOwn? Math.min(incoming, achieved): incoming);
+    known.set(ws, hasOwn||incomingKnown);
+    incomingMap.set(ws, incoming);
+  });
+  const succMap = new Map();
+  graph.predMap.forEach((preds, ws)=> preds.forEach((op,predWs)=>{ if(!succMap.has(predWs)) succMap.set(predWs, []); succMap.get(predWs).push(ws); }));
+  const stageResults = [];
+  (PT_STAGES||[]).forEach(st=>{
+    const members = (st.mcKeys||[]).map(String);
+    const memberSet = new Set(members);
+    const entryNodes = members.filter(ws=>{ const preds = graph.predMap.get(ws); if(!preds || !preds.size) return true; return [...preds.keys()].some(p=>!memberSet.has(p)); });
+    const exitNodes = members.filter(ws=>{ const succs = succMap.get(ws)||[]; if(!succs.length) return true; return succs.some(s=>!memberSet.has(s)); });
+    let anyRealExternalInput = false;
+    const seenSig = new Set();
+    let stageInput = 0;
+    entryNodes.forEach(ws=>{
+      const preds = graph.predMap.get(ws);
+      if(!preds || !preds.size) return; // genuine start node — not a false 0 input
+      anyRealExternalInput = true;
+      const extPreds = [...preds.keys()].filter(p=>!memberSet.has(p)).sort().join(',');
+      const sig = extPreds || ('INTERNAL_'+ws);
+      if(seenSig.has(sig)) return;
+      seenSig.add(sig);
+      const inc = incomingMap.get(ws);
+      stageInput += isFinite(inc) ? inc : 0;
+    });
+    let stageOutput = 0;
+    exitNodes.forEach(ws=>{ stageOutput += (clt.get(ws)||0); });
+    const anyOwn = members.some(hasOwnFn);
+    if(!anyOwn) return; // no IoT device anywhere in this Stage — nothing to judge
+    const type = anyRealExternalInput ? 'normal' : 'start';
+    stageResults.push({
+      stageNo: st.stageNo, type, members,
+      input: type==='start' ? null : Math.round(stageInput),
+      output: Math.round(stageOutput),
+      gap: type==='start' ? 0 : Math.round(stageInput - stageOutput)
+    });
+  });
+  return stageResults;
+}
+/* Groups ptComputeStageInputOutput() results by chain (the majority Part among a Stage's own
+   members) and flags, per chain in Stage order, a Stage whose OWN output is a new low for that
+   chain (worse than any earlier real-problem Stage) as "escalated" — the same escalation idea as
+   ptComputeChainWaterfall, now applied at the Stage granularity the user asked for. */
+function ptComputeStageWaterfallByChain(){
+  const stageIO = ptComputeStageInputOutput();
+  function partOfStage(st){
+    const counts = {};
+    st.members.forEach(ws=>{
+      const row = (PT_ROWS||[]).find(x=> String(x.mc)===String(ws));
+      const p = row ? row.part : '(unknown)';
+      counts[p] = (counts[p]||0)+1;
+    });
+    return Object.keys(counts).sort((a,b)=>counts[b]-counts[a])[0];
+  }
+  const byChain = new Map();
+  stageIO.forEach(st=>{
+    const chain = partOfStage(st);
+    if(!byChain.has(chain)) byChain.set(chain, []);
+    byChain.get(chain).push(st);
+  });
+  const result = [];
+  byChain.forEach((list, chain)=>{
+    list.sort((a,b)=> a.stageNo-b.stageNo);
+    let worstOutput = null;
+    const steps = list.map(st=>{
+      const isProblem = st.type==='normal' && st.gap>15;
+      let escalated = false;
+      if(isProblem){
+        if(worstOutput!=null && st.output < worstOutput) escalated = true;
+        if(worstOutput==null || st.output < worstOutput) worstOutput = st.output;
+      }
+      return {...st, isProblem, escalated};
+    });
+    result.push({chain, steps});
+  });
+  return result;
+}
 function ptComputeBottleneckReport(){
   if(!PT_NET || !PT_STAGES) return null;
   const mcStage = ptMcStageMap();
@@ -4982,7 +5132,9 @@ function ptComputeBottleneckReport(){
   const chainWise = ptComputeChainWiseBottlenecks(ownFaultRows);
   const topStagePerChain = ptComputeTopBottleneckStagePerChain(ownFaultRows);
   const stageIotBottlenecks = ptComputeStageIotBottlenecks();
-  return {rows, impactRanked, maskedOwnFault, chronicWatchlist, chainWise, topStagePerChain, stageIotBottlenecks, baseFinalOutput: graphCheck.baseFinalOutput, unknownSinks: graphCheck.unknownSinks};
+  const chainWaterfall = ptComputeChainWaterfall(rows);
+  const stageWaterfall = ptComputeStageWaterfallByChain();
+  return {rows, impactRanked, maskedOwnFault, chronicWatchlist, chainWise, topStagePerChain, stageIotBottlenecks, chainWaterfall, stageWaterfall, baseFinalOutput: graphCheck.baseFinalOutput, unknownSinks: graphCheck.unknownSinks};
 }
 function ptRenderBottleneckReport(){
   const rep = ptComputeBottleneckReport();
@@ -5063,7 +5215,32 @@ function ptRenderBottleneckReport(){
       <td>+${s.gap}</td>
       <td>${s.isBottleneck? '<span class="bn-tag bn-tag-own">বটলনেক</span>' : '<span class="muted">ঠিক আছে</span>'}</td>
     </tr>`).join('');
+  function ptOpOfWs(wsKey){
+    const row = (PT_ROWS||[]).find(x=> String(x.mc)===String(wsKey));
+    return row ? row.operation : '';
+  }
+  const stageWaterfallBlocks = (rep.stageWaterfall||[]).map(c=>`
+    <div class="ptm-sb-block" style="margin-bottom:10px;">
+      <div class="ptm-sb-title">${c.chain}</div>
+      <table><thead><tr><th>Stage</th><th>Input (উপরের Stage থেকে)</th><th>Output (এই Stage থেকে)</th><th>Gap</th><th>অবস্থা</th></tr></thead>
+      <tbody>${c.steps.map(s=>{
+        const statusTxt = s.type==='start' ? '— শুরুর Stage (কোনো upstream নাই)'
+          : (s.isProblem ? (s.escalated? '🔴🔴 আরও খারাপ — আগের যেকোনো Stage-এর চেয়ে কম output' : '🔴 এই Stage নিজে input-এর তুলনায় কম output দিচ্ছে')
+          : '✅ ঠিক আছে (যা পেয়েছে প্রায় তাই পাঠাচ্ছে)');
+        return `<tr>
+          <td><b>Stage ${s.stageNo}</b></td>
+          <td>${s.input!=null? s.input : '—'}</td>
+          <td><b>${s.output}</b></td>
+          <td>${s.type==='start'? '—' : (s.gap>=0?'+':'')+s.gap}</td>
+          <td>${statusTxt}</td>
+        </tr>`;
+      }).join('')}</tbody></table>
+    </div>`).join('');
   body.innerHTML = `
+    <h5>🌊 Stage Waterfall — প্রতিটা chain-এ Stage ধরে ধরে (WS নয়), উপর থেকে নিচে, Input vs Output</h5>
+    <p style="font-size:12.5px;color:#64748b;margin:2px 0 6px;">Input = এই Stage প্রকৃতপক্ষে আগের Stage(গুলো) থেকে যা পাচ্ছে। Output = এই Stage প্রকৃতপক্ষে পরের দিকে যা পাঠাচ্ছে। Gap = Input − Output (ধনাত্মক মানে এই Stage নিজে কিছু হারাচ্ছে)। 🔴🔴 মানে এই Stage-এর output chain-এর আগের যেকোনো সমস্যাযুক্ত Stage-এর চেয়েও কম — একটা নতুন, আরও খারাপ নিচু বিন্দু। (একটা পরিচিত সীমাবদ্ধতা: যখন এক Stage একাধিক pool-জোড়া পরবর্তী Stage-কে একসাথে সাপ্লাই দেয়, তখন কখনো Output সামান্য Input-এর চেয়ে বেশি দেখাতে পারে — এটা হিসাবের একটা known artifact, বটলনেক র‍্যাংকিং-এ এটা প্রভাব ফেলে না কারণ শুধু Gap>15 কেই সমস্যা ধরা হয়।)</p>
+    ${stageWaterfallBlocks || '<p class="muted">কোনো chain-এ Stage পাওয়া যায়নি।</p>'}
+
     <h5>📍 Stage-wise bottleneck (Top 8, Gap অনুযায়ী) — সরাসরি Stage-এর নিজের IoT vs Cap থেকে (কোনো WS breakdown ছাড়া)</h5>
     <table><thead><tr><th>Stage</th><th>IoT (achieved/target)</th><th>Cap</th><th>Util%</th><th>Gap</th><th>Status</th></tr></thead>
     <tbody>${stageIotRows || '<tr><td colspan="6" class="muted">কোনো Stage-এ IoT+Cap ডেটা পাওয়া যায়নি।</td></tr>'}</tbody></table>
