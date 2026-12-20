@@ -5230,138 +5230,64 @@ function ptRenderBottleneckReport(){
     document.getElementById('ptBnReport').style.display='block';
     return;
   }
-  const faultTag = f => f==='own' ? `<span class="bn-tag bn-tag-own">নিজের ফল্ট</span>`
-    : f==='upstream' ? `<span class="bn-tag bn-tag-upstream">upstream fault</span>`
-    : `<span class="muted">start/no-pred</span>`;
-  const rankRows = rep.impactRanked.map((r,i)=>`<tr>
-      <td>${i===0?'<span class="bn-tag bn-tag-rank1">Rank 1</span>':'Rank '+(i+1)}</td>
-      <td>WS ${r.wsKey}${r.stageNo!=null?' (Stage '+r.stageNo+')':''}</td>
-      <td>${r.achieved}</td>
-      <td>${r.capExpected!=null? r.capExpected : '—'}</td>
-      <td>${r.utilPct!=null? r.utilPct+'%' : '—'}</td>
-      <td><b>+${r.chainImpactDelta}</b></td>
-      <td>${r.cumulativeFinalOutput}</td>
-    </tr>`).join('');
-  const maskedRows = rep.maskedOwnFault.map(r=>`<tr>
-      <td>WS ${r.wsKey}${r.stageNo!=null?' (Stage '+r.stageNo+')':''}</td>
-      <td>${r.achieved}</td>
-      <td>${r.gap>=0?'+':''}${r.gap}</td>
-      <td>${r.mergeBottleneck? '✔ merge-এ প্রমাণিত' : '—'}</td>
-      <td>${r.chronic? (r.prevStockVal>=0?'+':'')+r.prevStockVal+(r.implausible?' ⚠ সম্ভবত ডেটা এন্ট্রি ভুল':'') : '—'}</td>
-    </tr>`).join('');
-  const watchRows = rep.chronicWatchlist.map(r=>`<tr>
-      <td>WS ${r.wsKey}${r.stageNo!=null?' (Stage '+r.stageNo+')':''}</td>
-      <td>${r.achieved}</td>
-      <td>${r.utilPct!=null? r.utilPct+'%' : '—'}</td>
-      <td>${r.mergeBottleneck? '✔ merge-এ প্রমাণিত' : '—'}</td>
-      <td>${r.chronic? (r.prevStockVal>=0?'+':'')+r.prevStockVal+(r.implausible?' ⚠ সম্ভবত ডেটা এন্ট্রি ভুল':'') : '—'}</td>
-    </tr>`).join('');
-  const allRows = rep.rows.map(r=>`<tr>
-      <td>WS ${r.wsKey}</td>
-      <td>${r.stageNo!=null? r.stageNo : '—'}</td>
-      <td>${r.achieved}</td>
-      <td>${r.capExpected!=null? r.capExpected : '—'}</td>
-      <td>${r.utilPct!=null? r.utilPct+'%' : '—'}</td>
-      <td>${r.available}</td>
-      <td>${r.gap>=0?'+':''}${r.gap}</td>
-      <td>${faultTag(r.fault)}</td>
-      <td>${r.chainImpactDelta>0? '+'+r.chainImpactDelta : (r.chainImpactDelta===0?'0 (masked)':'—')}</td>
-    </tr>`).join('');
-  const unknownSinkNote = (rep.unknownSinks && rep.unknownSinks.length)
-    ? `<p class="muted" style="font-size:12px;">⚠ WS ${rep.unknownSinks.join(', ')} — এই শেষ ধাপ(গুলো)-এর কোনো device-ও নেই, PreTask link-ও (Process Tag ফাইলে) পাওয়া যায়নি, তাই এগুলো এই হিসাবের বাইরে — এখানে দেখানো final output শুধু যেখানে ট্রেস করা গেছে (${rep.baseFinalOutput}) তার হিসাব, পুরো লাইনের শেষ পর্যন্ত নয়।</p>`
-    : '';
-  const chainWiseBlocks = (rep.chainWise||[]).map(c=>`
-    <div class="ptm-sb-block" style="margin-bottom:8px;">
-      <div class="ptm-sb-title">Stage ${c.part} (exit: WS ${c.exitNodes.join(', ')||'—'})</div>
-      ${c.top.length ? `<table><thead><tr><th>WS</th><th>Stage</th><th>Achieved</th><th>নিজের Gap</th><th>এই chain-এ impact</th></tr></thead>
-        <tbody>${c.top.map((t,i)=>`<tr>
-          <td>${i===0?'<span class="bn-tag bn-tag-rank1">①</span>':'②'} WS ${t.wsKey}</td>
-          <td>${t.stageNo!=null?t.stageNo:'—'}</td>
-          <td>${t.achieved}</td>
-          <td>+${t.gap}</td>
-          <td><b>${t.localDelta>0?'+'+t.localDelta:(t.localDelta===0?'0 (এই chain-এও masked)':'—')}</b></td>
-        </tr>`).join('')}</tbody></table>`
-      : `<p class="muted" style="font-size:12px;">এই chain-এ কোনো own-fault WS পাওয়া যায়নি।</p>`}
+  const wf = rep.realChainWaterfall || [];
+  const ranked = wf.filter(s=> s.status==='bottleneck').slice().sort((a,b)=> b.gap - a.gap);
+  const top3 = ranked.slice(0,3);
+  const topCards = top3.map((s,i)=>`
+    <div class="bn-card">
+      <div class="bn-card-k">${i===0?'সবচেয়ে খারাপ':'#'+(i+1)}</div>
+      <div class="bn-card-v">Stage ${s.stageNo}</div>
+      <div class="bn-card-d">${s.input} in → ${s.achieved} out (−${s.gap})</div>
     </div>`).join('');
-  const topStageRows = (rep.topStagePerChain||[]).map(c=>`
-    <tr>
-      <td><b>${c.chain}</b></td>
-      <td>Stage ${c.top.stageNo!=null?c.top.stageNo:'—'}</td>
-      <td>WS ${c.top.wsKey}</td>
-      <td>${c.top.achieved}</td>
-      <td>+${c.top.gap}</td>
-      <td><b>${c.top.localDelta>0?'+'+c.top.localDelta:'0 (masked)'}</b></td>
-    </tr>`).join('');
-  const stageIotRows = (rep.stageIotBottlenecks||[]).slice(0,8).map(s=>`
-    <tr>
-      <td><b>Stage ${s.stageNo}</b></td>
-      <td>IoT ${s.iotAch}/${s.iotExp}</td>
-      <td>${s.capExp}</td>
-      <td>${s.utilPct!=null?s.utilPct+'%':'—'}</td>
-      <td>+${s.gap}</td>
-      <td>${s.isBottleneck? '<span class="bn-tag bn-tag-own">বটলনেক</span>' : '<span class="muted">ঠিক আছে</span>'}</td>
-    </tr>`).join('');
-  function ptOpOfWs(wsKey){
-    const row = (PT_ROWS||[]).find(x=> String(x.mc)===String(wsKey));
-    return row ? row.operation : '';
-  }
-  const realChainStatusTxt = (s)=>{
-    if(s.status==='start') return `🔵 শুরুর Stage — নিজের achieved ${s.achieved}`;
-    if(s.status==='start-nodata') return `— শুরুর Stage, কোনো device নাই`;
-    if(s.status==='passthrough') return `— pass-through (নিজের device নাই, যা পেয়েছে তাই পাঠাচ্ছে)`;
-    if(s.status==='bottleneck') return `🔴 বটলনেক — Input-এর তুলনায় ${s.gap} কম Achieved`;
-    if(s.status==='caution') return `⚠️ Achieved, Input-এর চেয়ে অনেক বেশি — verify করা দরকার (pool/fan-out double-count হতে পারে)`;
-    if(s.status==='ok') return `✅ ঠিক আছে`;
+  const rankRows = ranked.map((s,i)=>`<tr><td>${i+1}</td><td><b>Stage ${s.stageNo}</b></td><td style="text-align:right;">${s.gap}</td></tr>`).join('');
+  const statusTag = (s)=>{
+    if(s.status==='start') return `<span class="bn-tag bn-tag-start">START</span>`;
+    if(s.status==='start-nodata') return `<span class="muted">start, no device</span>`;
+    if(s.status==='passthrough') return `<span class="muted">pass-through</span>`;
+    if(s.status==='bottleneck') return `<span class="bn-tag bn-tag-bn">${s.gap>100?'বড় বটলনেক':'বটলনেক'}</span>`;
+    if(s.status==='caution') return `<span class="bn-tag bn-tag-caution">verify</span>`;
+    if(s.status==='ok') return `<span class="bn-tag bn-tag-ok">ঠিক আছে</span>`;
     return '—';
   };
-  const realChainRows = (rep.realChainWaterfall||[]).map(s=>{
-    const typeTag = s.type==='merge' ? `<span class="bn-tag" style="background:#ede9fe;color:#5b21b6;">MERGE ← ${s.predStages.join(', ')}${s.weakSide!=null?' (দুর্বল পাশ: Stage '+s.weakSide+')':''}</span>`
-      : s.type==='start' ? `<span class="bn-tag" style="background:#dbeafe;color:#1e40af;">START</span>`
-      : `<span class="muted">← Stage ${s.predStages[0]!=null?s.predStages[0]:'—'}</span>`;
-    const rowCls = s.status==='bottleneck' ? 'style="background:#fff1f2;"' : s.status==='caution' ? 'style="background:#fef9c3;"' : s.status==='ok' ? 'style="background:#f0fdf4;"' : '';
-    return `<tr ${rowCls}>
-      <td><b>Stage ${s.stageNo}</b></td>
-      <td>${typeTag}</td>
-      <td>${s.input!=null? s.input : '—'}</td>
-      <td>${s.achieved!=null? s.achieved : '—'}</td>
-      <td>${s.gap!=null? (s.gap>=0?'+':'')+s.gap : '—'}</td>
-      <td>${realChainStatusTxt(s)}</td>
+  const chainRows = wf.map(s=>{
+    const fromTag = s.type==='merge' ? `<span class="bn-tag bn-tag-merge">MERGE</span> ${s.predStages.join('+')}${s.weakSide!=null?' <span class="weak">(দুর্বল: '+s.weakSide+')</span>':''}`
+      : s.type==='start' ? `<span class="bn-tag bn-tag-start">START</span>`
+      : (s.predStages[0]!=null ? s.predStages[0] : '—');
+    const rowCls = s.status==='bottleneck' ? 'bn-row-bn' : s.status==='caution' ? 'bn-row-caution' : s.status==='ok' ? 'bn-row-ok' : s.status==='passthrough' ? 'bn-row-pass' : '';
+    return `<tr class="${rowCls}">
+      <td><b>${s.stageNo}</b></td>
+      <td>${fromTag}</td>
+      <td style="text-align:right;">${s.input!=null? s.input : '—'}</td>
+      <td style="text-align:right;">${s.achieved!=null? s.achieved : '—'}</td>
+      <td style="text-align:right;">${s.gap!=null? (s.gap>=0?'+':'')+s.gap : '—'}</td>
+      <td>${statusTag(s)}</td>
     </tr>`;
   }).join('');
   body.innerHTML = `
-    <h5>🌊 Real Chain Waterfall — আসল Stage-to-Stage গ্রাফ অনুযায়ী (Part লেবেল বা Stage নম্বর অনুযায়ী নয়)</h5>
-    <p style="font-size:12.5px;color:#64748b;margin:2px 0 6px;">Input = এই Stage প্রকৃতপক্ষে তার আসল predecessor Stage(গুলো) থেকে যা পেয়েছে (pool-combined achieved; merge হলে দুই branch-এর MIN)। Achieved = এই Stage নিজে প্রকৃতপক্ষে যা করেছে (pool-WS একসাথে যোগ করা, কোনো একক WS কখনো full target-এর বিপরীতে দেখানো হয়নি)। Gap = Input − Achieved; Gap&gt;15 মানে এই Stage নিজেই আসল সমস্যা। MERGE Stage-এ যে branch কম দিচ্ছে সেটাই দুর্বল পাশ। ⚠️ ক্যশন মানে Achieved, Input-এর চেয়ে অনেক বেশি (pool/fan-out double-count হতে পারে) — এটা একটা নিশ্চিত finding নয়, verify করা দরকার।</p>
-    <table><thead><tr><th>Stage</th><th>Predecessor</th><th>Input</th><th>Achieved</th><th>Gap</th><th>অবস্থা</th></tr></thead>
-    <tbody>${realChainRows || '<tr><td colspan="6" class="muted">কোনো Stage পাওয়া যায়নি।</td></tr>'}</tbody></table>
+    <style>
+      .bn-cards{display:flex;gap:10px;margin:6px 0 16px;flex-wrap:wrap;}
+      .bn-card{flex:1;min-width:150px;background:#fff;border:1px solid #e2e8f0;border-left:4px solid #dc2626;border-radius:8px;padding:9px 11px;}
+      .bn-card-k{font-size:11px;color:#64748b;}
+      .bn-card-v{font-size:19px;font-weight:800;color:#dc2626;}
+      .bn-card-d{font-size:11px;color:#475569;margin-top:2px;}
+      .bn-row-bn{background:#fef2f2;} .bn-row-ok{background:#f0fdf4;} .bn-row-caution{background:#fef9c3;}
+      .bn-row-pass td{color:#94a3b8;font-style:italic;}
+      .bn-tag-start{background:#2563eb;color:#fff;} .bn-tag-merge{background:#7c3aed;color:#fff;}
+      .bn-tag-bn{background:#dc2626;color:#fff;} .bn-tag-ok{background:#16a34a;color:#fff;}
+      .bn-tag-caution{background:#d97706;color:#fff;}
+      .weak{color:#dc2626;font-weight:600;font-size:11px;}
+    </style>
+    <h5>🎯 আজকের সবচেয়ে বড় বটলনেক</h5>
+    <div class="bn-cards">${topCards || '<p class="muted">কোনো বটলনেক পাওয়া যায়নি।</p>'}</div>
 
-    <h5>📍 Stage-wise bottleneck (Top 8, Gap অনুযায়ী) — সরাসরি Stage-এর নিজের IoT vs Cap থেকে (কোনো WS breakdown ছাড়া)</h5>
-    <table><thead><tr><th>Stage</th><th>IoT (achieved/target)</th><th>Cap</th><th>Util%</th><th>Gap</th><th>Status</th></tr></thead>
-    <tbody>${stageIotRows || '<tr><td colspan="6" class="muted">কোনো Stage-এ IoT+Cap ডেটা পাওয়া যায়নি।</td></tr>'}</tbody></table>
+    <h5>📊 র‍্যাংক করা বটলনেক (Gap অনুযায়ী)</h5>
+    <table><thead><tr><th>#</th><th>Stage</th><th style="text-align:right;">Gap</th></tr></thead>
+    <tbody>${rankRows || '<tr><td colspan="3" class="muted">কোনো বটলনেক নাই।</td></tr>'}</tbody></table>
 
-    <h5>🎯 প্রতিটা chain-এর Top impactful bottleneck Stage — যার কারণে সেই chain-এর production hamper হচ্ছে</h5>
-    <table><thead><tr><th>Chain</th><th>Bottleneck Stage</th><th>WS</th><th>Achieved</th><th>নিজের Gap</th><th>Chain-এ impact</th></tr></thead>
-    <tbody>${topStageRows || '<tr><td colspan="6" class="muted">কোনো chain-এ own-fault পাওয়া যায়নি।</td></tr>'}</tbody></table>
-
-    <h5>🏆 Priority sequence — একটার পর একটা ঠিক করার ক্রম (iterative, Toyota-style — ঠিক করলে ফাইনাল output কত বাড়বে, তারপর পরেরটা কোনটা তা আবার মেপে)</h5>
-    <p style="font-size:12.5px;color:#64748b;margin:2px 0 6px;">আজকের ট্রেসযোগ্য ফাইনাল output: <b>${rep.baseFinalOutput}</b></p>
-    <table><thead><tr><th>Rank</th><th>WS</th><th>Achieved</th><th>Cap</th><th>Util%</th><th>Output বাড়বে</th><th>এই fix-এর পর cumulative output</th></tr></thead>
-    <tbody>${rankRows || '<tr><td colspan="7" class="muted">কোনো WS ঠিক করলে আজকের final output বাড়বে না — সব own-fault WS আগেই অন্য কিছু দিয়ে masked।</td></tr>'}</tbody></table>
-    ${unknownSinkNote}
-
-    <h5>🔗 Stage-wise impact — প্রতিটা Stage-এর নিজের ১-২টা আসল impactful WS (সেই Stage-এর exit পয়েন্টে, global ranking-এ masked হলেও; Stage ক্রমানুসারে ১→শেষ)</h5>
-    ${chainWiseBlocks || '<p class="muted">কোনো Stage-এ own-fault WS পাওয়া যায়নি।</p>'}
-
-    <h5>🚫 Masked own-fault WS (নিজে কম করছে, কিন্তু নিজ chain-এর অন্য কোনো WS আগেই বেশি কড়াকড়ি সীমাবদ্ধ করছে — একাই ঠিক করলে আজ output বাড়বে না)</h5>
-    <table><thead><tr><th>WS</th><th>Achieved</th><th>নিজের Gap</th><th>Merge-bottleneck?</th><th>Cumulative Previous Stock</th></tr></thead>
-    <tbody>${maskedRows || '<tr><td colspan="5" class="muted">কিছু পাওয়া যায়নি।</td></tr>'}</tbody></table>
-
-    <h5>⏳ Chronic / Confirmed-merge watchlist (আজ ফাইনাল output না বাড়ালেও দীর্ঘদিনের সত্যিকারের সমস্যা)</h5>
-    <table><thead><tr><th>WS</th><th>Achieved</th><th>Util%</th><th>Merge-bottleneck?</th><th>Cumulative Previous Stock</th></tr></thead>
-    <tbody>${watchRows || '<tr><td colspan="5" class="muted">কিছু পাওয়া যায়নি।</td></tr>'}</tbody></table>
-
-    <h5>📋 সব own-IoT WS — পূর্ণ তালিকা</h5>
-    <table><thead><tr><th>WS</th><th>Stage</th><th>Achieved</th><th>Cap</th><th>Util%</th><th>Available</th><th>Gap</th><th>Fault</th><th>Chain impact (delta)</th></tr></thead>
-    <tbody>${allRows}</tbody></table>`;
+    <h5 style="margin-top:16px;">🔗 সম্পূর্ণ Chain Flow (আসল Stage-to-Stage)</h5>
+    <table><thead><tr><th>Stage</th><th>From</th><th style="text-align:right;">In</th><th style="text-align:right;">Out</th><th style="text-align:right;">Gap</th><th>Status</th></tr></thead>
+    <tbody>${chainRows || '<tr><td colspan="6" class="muted">কোনো Stage পাওয়া যায়নি।</td></tr>'}</tbody></table>
+    <p class="muted" style="font-size:11px;margin-top:6px;">verify ট্যাগ মানে Achieved, Input-এর চেয়ে অনেক বেশি — pool/fan-out double-count হতে পারে, নিশ্চিত finding নয়।</p>`;
   document.getElementById('ptBnReport').style.display='block';
 }
 document.getElementById('ptBnReportClose').addEventListener('click', ()=>{
